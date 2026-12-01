@@ -9,8 +9,9 @@ use Illuminate\Support\Facades\Log;
 /**
  * Klien baca-saja ke wa-api untuk riwayat pesan.
  *
- * Dipakai di dua tempat: Inbox (menggabungkan pesan keluar ke tampilan
- * percakapan) dan perintah `inbox:backfill` (menarik riwayat masuk lama).
+ * Dipakai Inbox: pesan masuk dibaca dari arsip `/inbound` wa-api dan pesan
+ * keluar dari `/messages`. Dashboard tidak menyimpan salinan keduanya, supaya
+ * hanya ada satu sumber kebenaran.
  *
  * Sengaja baca-saja dan sengaja mengembalikan `null` saat gagal, bukan
  * melempar exception: gateway yang mati tidak boleh membuat inbox ikut mati.
@@ -50,15 +51,40 @@ class WaApiClient
         return $this->ambil('/messages/all', ['limit' => $limit]);
     }
 
-    /** Satu halaman riwayat pesan masuk (untuk backfill). */
-    public function halamanMasuk(int $page, int $limit = 200, ?string $sessionId = null): ?array
+    /**
+     * Satu halaman arsip pesan masuk PRIBADI, terbaru lebih dulu.
+     *
+     * `chatType=private` wajib: arsip wa-api juga memuat pesan grup, dan pesan
+     * grup punya `fromPhone` pengirimnya. Tanpa saringan ini, obrolan grup
+     * bercampur ke percakapan pribadi nomor yang sama — dan balasan operator
+     * terkirim ke orangnya, bukan ke grup.
+     *
+     * Endpoint `/inbound/conversation(s)` tidak dipakai karena tidak bisa
+     * menyaring jenis obrolan.
+     */
+    public function masukPribadi(int $page, int $limit = 200, ?string $sessionId = null, ?string $fromPhone = null): ?array
     {
-        $query = ['page' => max(1, $page), 'limit' => $limit];
+        $query = ['chatType' => 'private', 'page' => max(1, $page), 'limit' => $limit];
         if ($sessionId !== null && $sessionId !== '') {
             $query['sessionId'] = $sessionId;
         }
+        if ($fromPhone !== null && $fromPhone !== '') {
+            $query['fromPhone'] = $fromPhone;
+        }
 
         return $this->ambil('/inbound', $query);
+    }
+
+    /**
+     * Daftar percakapan pribadi: satu baris per sesi+nomor dengan pesan masuk
+     * terakhir dan jumlah seluruh pesan masuknya (`total`), maks. 200.
+     *
+     * `chatType=private` dikirim eksplisit walau sudah bawaan wa-api, supaya
+     * pesan grup tidak tercampur bila bawaannya berubah.
+     */
+    public function percakapanPribadi(int $limit = 200): ?array
+    {
+        return $this->ambil('/inbound/conversations', ['chatType' => 'private', 'limit' => max(1, min($limit, 200))]);
     }
 
     /**

@@ -27,7 +27,7 @@ const navItems = [
   { id: 'inbox', label: 'Inbox', icon: Inbox, desc: 'Pesan masuk' },
   { id: 'templates', label: 'Templates', icon: FileText, badgeKey: 'templatesTotal', desc: 'Pustaka pesan' },
   { id: 'playground', label: 'Playground', icon: Terminal, desc: 'Simulator endpoint' },
-  { id: 'settings', label: 'API & Auth', icon: Settings, desc: 'Kredensial gateway' },
+  { id: 'settings', label: 'Info Koneksi', icon: Settings, desc: 'Gateway, akun, dan alamat integrasi' },
 ];
 
 const coreBottomNav = navItems.slice(0, 4);

@@ -5,14 +5,16 @@ namespace App\Http\Controllers;
 use App\Models\WaCampaign;
 use App\Models\WaContact;
 use App\Models\WaGroup;
-use App\Models\WaInboundMessage;
 use App\Models\WaTemplate;
 use App\Services\InboxHistory;
+use App\Services\ReverseOtp;
 use App\Services\WaApiClient;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Str;
 
 /**
  * API data CRM yang dipakai dashboard sisi browser.
@@ -496,7 +498,7 @@ class CrmController extends Controller
         $oldPhone = $contact->getOriginal('phone');
         $contact->save();
 
-        // Sinkronkan pembaruan kontak ke seluruh antrean kampanye milik pengguna
+        // Sinkronkan pembaruan kontak ke seluruh antrean broadcast milik pengguna
         $campaigns = WaCampaign::where('user_id', $user['id'])->get();
         foreach ($campaigns as $camp) {
             $queue = $camp->queue;
@@ -695,16 +697,7 @@ class CrmController extends Controller
         $templates = WaTemplate::where('user_id', $user['id'])->orderByDesc('id')->get();
 
         return response()->json([
-            'templates' => $templates->map(fn (WaTemplate $t) => [
-                'id' => (string) $t->id,
-                'title' => $t->title,
-                'messageType' => $t->message_type,
-                'mediaType' => $t->media_type,
-                'mediaUrl' => $t->media_url,
-                'fileName' => $t->file_name,
-                'content' => $t->content,
-                'location' => $t->location,
-            ])->values(),
+            'templates' => $templates->map(fn (WaTemplate $t) => $this->templatePayload($t))->values(),
         ]);
     }
 
@@ -737,16 +730,7 @@ class CrmController extends Controller
         ]);
 
         return response()->json([
-            'template' => [
-                'id' => (string) $template->id,
-                'title' => $template->title,
-                'messageType' => $template->message_type,
-                'mediaType' => $template->media_type,
-                'mediaUrl' => $template->media_url,
-                'fileName' => $template->file_name,
-                'content' => $template->content,
-                'location' => $template->location,
-            ],
+            'template' => $this->templatePayload($template),
         ], 201);
     }
 
@@ -772,6 +756,8 @@ class CrmController extends Controller
             'location' => ['nullable', 'array'],
         ])->validate();
 
+        $mediaLama = $template->media_url;
+
         $template->update([
             'title' => $data['title'],
             'message_type' => $data['messageType'],
@@ -782,17 +768,12 @@ class CrmController extends Controller
             'location' => $data['location'] ?? null,
         ]);
 
+        if ($mediaLama !== $template->media_url) {
+            $this->hapusMediaLokal($mediaLama, $user['id']);
+        }
+
         return response()->json([
-            'template' => [
-                'id' => (string) $template->id,
-                'title' => $template->title,
-                'messageType' => $template->message_type,
-                'mediaType' => $template->media_type,
-                'mediaUrl' => $template->media_url,
-                'fileName' => $template->file_name,
-                'content' => $template->content,
-                'location' => $template->location,
-            ],
+            'template' => $this->templatePayload($template),
         ]);
     }
 
@@ -807,15 +788,171 @@ class CrmController extends Controller
             return response()->json(['error' => 'Template tidak ditemukan.'], 404);
         }
 
+        $mediaLama = $template->media_url;
         $template->delete();
+        $this->hapusMediaLokal($mediaLama, $user['id']);
 
         return response()->json(['success' => true]);
+    }
+
+    /** Bentuk keluaran template, dipakai daftar, simpan, dan ubah. */
+    private function templatePayload(WaTemplate $t): array
+    {
+        return [
+            'id' => (string) $t->id,
+            'title' => $t->title,
+            'messageType' => $t->message_type,
+            'mediaType' => $t->media_type,
+            'mediaUrl' => $t->media_url,
+            'fileName' => $t->file_name,
+            'content' => $t->content,
+            'location' => $t->location,
+            // URL unggahan sementara wa-api (`/api/v1/media/<id>`) dihapus
+            // otomatis setelah 6 jam. Template lama yang masih memakainya harus
+            // diunggah ulang; penanda ini dipakai UI untuk memperingatkan.
+            'mediaEphemeral' => is_string($t->media_url)
+                && str_contains($t->media_url, '/api/v1/media/'),
+        ];
+    }
+
+    // ------------------------------------------------------------------- Media
+
+    /**
+     * Tipe berkas yang boleh diunggah sebagai media template.
+     *
+     * Daftar putih berdasarkan isi berkas (bukan ekstensi). SVG dan HTML
+     * sengaja tidak ada: berkas disajikan dari domain dashboard, dan keduanya
+     * bisa membawa skrip.
+     */
+    private const MIME_MEDIA = [
+        'image/jpeg' => ['image', 'jpg'],
+        'image/png' => ['image', 'png'],
+        'image/webp' => ['image', 'webp'],
+        'image/gif' => ['image', 'gif'],
+        'video/mp4' => ['video', 'mp4'],
+        'video/quicktime' => ['video', 'mov'],
+        'video/3gpp' => ['video', '3gp'],
+        'audio/mpeg' => ['audio', 'mp3'],
+        'audio/ogg' => ['audio', 'ogg'],
+        'audio/mp4' => ['audio', 'm4a'],
+        'audio/aac' => ['audio', 'aac'],
+        'audio/webm' => ['audio', 'webm'],
+        'application/pdf' => ['document', 'pdf'],
+        'application/msword' => ['document', 'doc'],
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document' => ['document', 'docx'],
+        'application/vnd.ms-excel' => ['document', 'xls'],
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' => ['document', 'xlsx'],
+        'application/vnd.ms-powerpoint' => ['document', 'ppt'],
+        'application/vnd.openxmlformats-officedocument.presentationml.presentation' => ['document', 'pptx'],
+        'application/zip' => ['document', 'zip'],
+        'text/plain' => ['document', 'txt'],
+        'text/csv' => ['document', 'csv'],
+    ];
+
+    /** Batas ukuran unggahan (KB). Sama dengan batas media WhatsApp. */
+    private const MAKS_MEDIA_KB = 16384;
+
+    /**
+     * Unggah media template ke penyimpanan dashboard.
+     *
+     * Sebelumnya berkas diunggah ke `/media/upload` wa-api, yang menghapusnya
+     * setelah 6 jam — sementara URL-nya tersimpan permanen di template, jadi
+     * blast dengan template media gagal keesokan harinya. Sekarang berkas
+     * disimpan di disk `public` Laravel dan wa-api mengunduhnya dari
+     * `APP_URL/storage/...` saat pesan dikirim. Karena itu `APP_URL` harus bisa
+     * dijangkau dari server wa-api, dan `php artisan storage:link` wajib ada.
+     *
+     * Berkas disimpan per pemilik dengan nama acak (UUID), sehingga URL tidak
+     * bisa ditebak dari nama berkas aslinya.
+     */
+    public function uploadMedia(Request $request)
+    {
+        if (! $user = $this->authorize($request)) {
+            return $this->unauthorized();
+        }
+
+        $berkas = $request->file('file');
+        if (! $berkas || ! $berkas->isValid()) {
+            // PHP membuang berkas yang melebihi upload_max_filesize/post_max_size
+            // sebelum Laravel melihatnya, jadi pesan ini mencakup kasus itu.
+            return response()->json([
+                'error' => 'Berkas tidak diterima server. Pastikan ukurannya tidak melebihi 16 MB.',
+            ], 422);
+        }
+
+        if ($berkas->getSize() > self::MAKS_MEDIA_KB * 1024) {
+            return response()->json(['error' => 'Ukuran berkas maksimal 16 MB.'], 422);
+        }
+
+        $mime = (string) $berkas->getMimeType();
+        if (! isset(self::MIME_MEDIA[$mime])) {
+            return response()->json([
+                'error' => "Tipe berkas tidak didukung ({$mime}). Gunakan gambar, video, audio, PDF, atau dokumen Office.",
+            ], 422);
+        }
+
+        [$jenis, $ekstensi] = self::MIME_MEDIA[$mime];
+        $path = $berkas->storeAs(
+            $this->folderMedia($user['id']),
+            Str::uuid()->toString().'.'.$ekstensi,
+            'public',
+        );
+
+        if ($path === false) {
+            return response()->json(['error' => 'Berkas gagal disimpan di server dashboard.'], 500);
+        }
+
+        return response()->json([
+            'id' => basename($path),
+            'url' => Storage::disk('public')->url($path),
+            'fileName' => $berkas->getClientOriginalName(),
+            'mimeType' => $mime,
+            'size' => $berkas->getSize(),
+            'mediaType' => $jenis,
+        ], 201);
+    }
+
+    /** Folder media milik satu pengguna; id wa-api di-hash supaya tidak terpampang di URL. */
+    private function folderMedia(string $userId): string
+    {
+        return 'media/'.substr(hash('sha256', $userId), 0, 16);
+    }
+
+    /**
+     * Hapus berkas media lokal yang tidak lagi dipakai template mana pun.
+     *
+     * Hanya berkas di folder milik pengguna ini yang disentuh, dan hanya bila
+     * tidak ada template lain miliknya yang masih menunjuk URL yang sama
+     * (template bisa diduplikasi dengan URL yang sama). URL dari luar — wa-api
+     * atau tautan publik — dibiarkan.
+     */
+    private function hapusMediaLokal(?string $url, string $userId): void
+    {
+        if (! is_string($url) || $url === '') {
+            return;
+        }
+
+        $awalan = rtrim(Storage::disk('public')->url($this->folderMedia($userId)), '/').'/';
+        if (! str_starts_with($url, $awalan)) {
+            return;
+        }
+
+        $nama = basename(substr($url, strlen($awalan)));
+        if ($nama === '' || $nama === '.' || $nama === '..') {
+            return;
+        }
+
+        if (WaTemplate::where('user_id', $userId)->where('media_url', $url)->exists()) {
+            return;
+        }
+
+        Storage::disk('public')->delete($this->folderMedia($userId).'/'.$nama);
     }
 
     // --------------------------------------------------------------- Campaigns
 
     /**
-     * Bentuk keluaran kampanye yang dipakai daftar maupun detail.
+     * Bentuk keluaran broadcast yang dipakai daftar maupun detail.
      * Dipusatkan supaya field baru (mis. `queue`) tidak perlu ditambahkan di
      * beberapa tempat dan berisiko tidak konsisten.
      */
@@ -832,6 +969,7 @@ class CrmController extends Controller
             'templateTitle' => $c->template_title,
             'messageSource' => $c->message_source ?? 'template',
             'messageContent' => $c->message_content,
+            'optIn' => (bool) $c->opt_in,
             'totalRecipients' => $c->total_recipients,
             'sentCount' => $c->sent_count,
             'deliveredCount' => $c->delivered_count,
@@ -894,6 +1032,7 @@ class CrmController extends Controller
             'templateTitle' => ['nullable', 'string', 'max:180'],
             'messageSource' => ['nullable', 'string', 'in:template,manual'],
             'messageContent' => ['nullable', 'string', 'max:10000'],
+            'optIn' => ['nullable', 'boolean'],
             'totalRecipients' => ['nullable', 'integer', 'min:0', 'max:100000'],
             'status' => ['nullable', 'in:idle,in_progress,paused,completed,failed'],
             'sessionUsed' => ['nullable', 'string', 'max:120'],
@@ -918,6 +1057,7 @@ class CrmController extends Controller
             'template_title' => $data['templateTitle'] ?? null,
             'message_source' => $data['messageSource'] ?? 'template',
             'message_content' => $data['messageContent'] ?? null,
+            'opt_in' => (bool) ($data['optIn'] ?? false),
             'total_recipients' => $data['totalRecipients'] ?? 0,
             'status' => $data['status'] ?? 'idle',
             'session_used' => $data['sessionUsed'] ?? null,
@@ -935,7 +1075,7 @@ class CrmController extends Controller
 
         $campaign = WaCampaign::where('user_id', $user['id'])->find($id);
         if (! $campaign) {
-            return response()->json(['error' => 'Kampanye tidak ditemukan.'], 404);
+            return response()->json(['error' => 'Broadcast tidak ditemukan.'], 404);
         }
 
         $data = Validator::make($request->all(), [
@@ -950,6 +1090,7 @@ class CrmController extends Controller
             'templateTitle' => ['sometimes', 'nullable', 'string', 'max:180'],
             'messageSource' => ['sometimes', 'nullable', 'string', 'in:template,manual'],
             'messageContent' => ['sometimes', 'nullable', 'string', 'max:10000'],
+            'optIn' => ['sometimes', 'boolean'],
             'totalRecipients' => ['sometimes', 'integer', 'min:0', 'max:100000'],
             'sentCount' => ['sometimes', 'integer', 'min:0'],
             'deliveredCount' => ['sometimes', 'integer', 'min:0'],
@@ -981,6 +1122,7 @@ class CrmController extends Controller
             'templateTitle' => 'template_title',
             'messageSource' => 'message_source',
             'messageContent' => 'message_content',
+            'optIn' => 'opt_in',
             'totalRecipients' => 'total_recipients',
             'sentCount' => 'sent_count',
             'deliveredCount' => 'delivered_count',
@@ -1010,7 +1152,7 @@ class CrmController extends Controller
 
         $campaign = WaCampaign::where('user_id', $user['id'])->find($id);
         if (! $campaign) {
-            return response()->json(['error' => 'Kampanye tidak ditemukan.'], 404);
+            return response()->json(['error' => 'Broadcast tidak ditemukan.'], 404);
         }
 
         $campaign->delete();
@@ -1023,14 +1165,17 @@ class CrmController extends Controller
     /**
      * Daftar percakapan, satu baris per nomor, dua arah.
      *
-     * Pesan masuk dikelompokkan di SQL (satu nomor bisa punya ribuan pesan).
-     * Pesan keluar diringkas dari wa-api dalam SATU panggilan untuk semua sesi,
-     * bukan satu panggilan per percakapan: daftar bisa berisi puluhan nomor dan
-     * memanggil gateway per baris akan membuat halaman ini menunggu puluhan
-     * timeout saat gateway bermasalah.
+     * Kedua arah dibaca dari wa-api: pesan masuk dari arsip `/inbound`
+     * (hanya obrolan pribadi), pesan keluar dari `/messages`. Dashboard tidak
+     * menyimpan salinan, jadi tidak ada dua sumber yang bisa saling berbeda.
      *
-     * Bila wa-api tidak bisa dihubungi, daftar tetap tampil berisi percakapan
-     * yang punya pesan masuk, dengan `outboundAvailable: false`.
+     * Pesan masuk dari dua permintaan: jendela arsip terbaru
+     * (`BATAS_HALAMAN_MASUK` x 200 pesan, membawa jenis pesan) dan
+     * `/inbound/conversations?chatType=private` (200 percakapan terbaru dengan
+     * jumlah pesan masuk seluruhnya).
+     *
+     * Bila arsip tidak bisa dibaca, daftar tidak bisa disusun sama sekali dan
+     * jawabannya 502, bukan daftar kosong yang menyesatkan.
      */
     public function inbox(Request $request)
     {
@@ -1048,65 +1193,24 @@ class CrmController extends Controller
             $arah = 'all';
         }
 
-        // Ambil lebih banyak dari `limit` permintaan: setelah digabung dengan
-        // pesan keluar, sebagian baris bisa tersisih dan daftar jadi lebih
-        // pendek dari yang diminta.
-        $batasMuat = 200;
-
-        $query = DB::table('wa_inbound_messages as a')
-            ->where('a.user_id', $user['id'])
-            ->whereNotNull('a.from_phone')
-            ->whereRaw('a.id = (
-                SELECT b.id FROM wa_inbound_messages b
-                WHERE b.user_id = a.user_id
-                  AND b.session_id = a.session_id
-                  AND b.from_phone = a.from_phone
-                ORDER BY b.received_at DESC, b.id DESC
-                LIMIT 1
-            )');
-
-        if ($sessionId !== '') {
-            $query->where('a.session_id', $sessionId);
-        }
-
-        $rows = $query
-            ->orderByDesc('a.received_at')
-            ->limit($batasMuat)
-            ->get(['a.session_id', 'a.from_phone', 'a.push_name', 'a.text', 'a.type', 'a.received_at']);
-
-        // Jumlah pesan masuk per percakapan, satu query agregat untuk semuanya.
-        $hitungMasuk = DB::table('wa_inbound_messages')
-            ->where('user_id', $user['id'])
-            ->whereNotNull('from_phone')
-            ->selectRaw('session_id, from_phone, count(*) as total')
-            ->groupBy('session_id', 'from_phone')
-            ->get()
-            ->mapWithKeys(fn ($r) => [
-                InboxHistory::kunci($r->session_id, $r->from_phone) => (int) $r->total,
-            ])
-            ->all();
-
-        $konversasi = [];
-        foreach ($rows as $r) {
-            $kunci = InboxHistory::kunci($r->session_id, $r->from_phone);
-            $konversasi[$kunci] = [
-                'sessionId' => $r->session_id,
-                'phone' => $r->from_phone,
-                'name' => $r->push_name,
-                'lastText' => $r->text,
-                'lastType' => $r->type,
-                'lastAt' => InboxHistory::waktuLokal($r->received_at),
-                'lastDirection' => 'in',
-                'lastStatus' => null,
-                'batchId' => null,
-                'inboundCount' => $hitungMasuk[$kunci] ?? 0,
-            ];
-        }
-
         $klien = $this->klienRiwayat($request);
+        $masuk = $klien !== null ? $this->jendelaMasuk($request, $klien, $sessionId) : null;
+        if ($masuk === null) {
+            return response()->json([
+                'error' => 'Arsip pesan masuk di wa-api tidak dapat dibaca. Coba lagi sebentar.',
+            ], 502);
+        }
+
+        $penyamar = $this->penyamar($user['id']);
+        $konversasi = InboxHistory::ringkasMasuk($masuk, $penyamar);
+        $percakapan = $this->daftarPercakapan($request, $klien);
+        if ($percakapan !== null) {
+            $konversasi = InboxHistory::gabungPercakapan($konversasi, $percakapan, $penyamar, $sessionId);
+        }
+
         $ringkasKeluar = [];
         $outboundTersedia = false;
-        if ($klien !== null && config('services.wa_api.history_enabled')) {
+        if (config('services.wa_api.history_enabled')) {
             $hasil = $klien->ringkasanKeluar(InboxHistory::BATAS_RINGKASAN);
             if ($hasil !== null) {
                 $outboundTersedia = true;
@@ -1151,8 +1255,8 @@ class CrmController extends Controller
         }
 
         // Sesi yang sudah dihapus di wa-api tidak boleh muncul lagi. Riwayat
-        // pesannya tetap tersimpan (tidak ada yang menghapusnya), jadi tanpa
-        // saringan ini nomor-nomor lama terus tampil di inbox.
+        // pesannya tetap tersimpan di sana, jadi tanpa saringan ini nomor-nomor
+        // lama terus tampil di inbox.
         $sesiAktif = $this->sesiAktif($request);
         if ($sesiAktif !== null) {
             $konversasi = array_filter(
@@ -1180,19 +1284,11 @@ class CrmController extends Controller
         if ($sesiAktif !== null) {
             $daftarSesi = array_values($sesiAktif);
         } else {
-            // wa-api tidak terjangkau: tampilkan sesi yang benar-benar punya
-            // pesan di database sendiri, tanpa nama/status.
-            $idLokal = DB::table('wa_inbound_messages')
-                ->where('user_id', $user['id'])
-                ->whereNotNull('from_phone')
-                ->select('session_id')
-                ->distinct()
-                ->pluck('session_id')
-                ->all();
-
+            // Daftar sesi tidak terbaca: tampilkan sesi yang muncul di
+            // percakapan, tanpa nama/status.
             $daftarSesi = array_map(
                 fn ($id) => ['id' => $id, 'name' => null, 'phone' => null, 'status' => null],
-                array_values(array_unique(array_filter($idLokal))),
+                array_values(array_unique(array_column($konversasi, 'sessionId'))),
             );
         }
 
@@ -1210,10 +1306,11 @@ class CrmController extends Controller
     /**
      * Riwayat satu percakapan, urut lama ke baru, dua arah.
      *
-     * Pesan masuk dibaca dari database sendiri (teksnya sudah disamarkan dari
-     * token OTP). Pesan keluar dibaca langsung dari wa-api: isinya tidak pernah
-     * melewati dashboard saat dikirim, jadi tidak ada salinan lokal yang bisa
-     * dibaca. Status yang tampil juga status asli dari sana.
+     * Pesan masuk dari arsip `/inbound` wa-api (obrolan pribadi saja, token OTP
+     * disamarkan sebelum dikirim ke browser). Pesan keluar juga dari wa-api,
+     * lengkap dengan status aslinya. Bila pesan keluar gagal dibaca, pesan
+     * masuk tetap tampil dengan penanda `degraded`; bila pesan masuk yang gagal
+     * dibaca, jawabannya 502.
      */
     public function conversation(Request $request)
     {
@@ -1228,7 +1325,7 @@ class CrmController extends Controller
         ])->validate();
 
         // Sesi yang sudah dihapus tidak boleh dibuka lagi: pesannya masih ada
-        // di database, tetapi menampilkannya membuat operator membalas dari
+        // di wa-api, tetapi menampilkannya membuat operator membalas dari
         // nomor yang tidak lagi terhubung.
         $sesiAktif = $this->sesiAktif($request);
         if ($sesiAktif !== null && ! isset($sesiAktif[$data['sessionId']])) {
@@ -1238,27 +1335,37 @@ class CrmController extends Controller
         }
 
         $batas = (int) ($data['limit'] ?? InboxHistory::BATAS_PESAN);
+        $klien = $this->klienRiwayat($request);
 
-        // Diambil dari yang terbaru lalu dibalik, supaya percakapan panjang
-        // menampilkan pesan terkini — bukan 300 pesan paling tua.
-        $masuk = WaInboundMessage::where('user_id', $user['id'])
-            ->where('session_id', $data['sessionId'])
-            ->where('from_phone', $data['phone'])
-            ->orderByDesc('received_at')
-            ->orderByDesc('id')
-            ->limit($batas)
-            ->get()
-            ->reverse()
-            ->map(fn (WaInboundMessage $m) => InboxHistory::petakanMasuk($m))
-            ->values()
-            ->all();
+        // Arsip urut terbaru lebih dulu; cukup sampai `$batas` pesan terkini.
+        $barisMasuk = [];
+        for ($halaman = 1; $halaman <= InboxHistory::BATAS_HALAMAN; $halaman++) {
+            $hasil = $klien?->masukPribadi($halaman, 200, $data['sessionId'], $data['phone']);
+            if ($hasil === null) {
+                return response()->json([
+                    'error' => 'Arsip pesan masuk di wa-api tidak dapat dibaca. Coba lagi sebentar.',
+                ], 502);
+            }
+
+            $batch = is_array($hasil['messages'] ?? null) ? $hasil['messages'] : [];
+            $barisMasuk = array_merge($barisMasuk, $batch);
+
+            if (count($barisMasuk) >= $batas || count($batch) < 200) {
+                break;
+            }
+        }
+
+        $samarkan = $this->penyamar($user['id']);
+        $masuk = array_map(
+            fn (array $baris) => InboxHistory::petakanMasuk($baris, $samarkan),
+            array_slice(array_filter($barisMasuk, 'is_array'), 0, $batas),
+        );
 
         $keluar = [];
         $degraded = false;
         $aktif = (bool) config('services.wa_api.history_enabled');
-        $klien = $this->klienRiwayat($request);
 
-        if ($aktif && $klien !== null) {
+        if ($aktif) {
             $terkumpul = [];
             $offset = 0;
 
@@ -1284,10 +1391,6 @@ class CrmController extends Controller
                     $keluar[] = InboxHistory::petakanKeluar($baris);
                 }
             }
-        } else {
-            // Riwayat keluar dimatikan lewat konfigurasi: bukan kegagalan, jadi
-            // tidak perlu banner peringatan.
-            $degraded = false;
         }
 
         $gabung = InboxHistory::gabung($masuk, $keluar);
@@ -1298,6 +1401,93 @@ class CrmController extends Controller
             'degraded' => $degraded,
             'outboundEnabled' => $aktif,
         ]);
+    }
+
+    /**
+     * Jendela pesan masuk pribadi terbaru untuk menyusun daftar percakapan.
+     *
+     * Di-cache 15 detik per kunci API + saringan sesi: Inbox memuat ulang
+     * daftar secara berkala, dan seluruh pengguna dashboard berbagi satu IP
+     * terhadap batas 240 permintaan/menit wa-api. Kolom `raw` dibuang sebelum
+     * disimpan supaya cache tidak membengkak.
+     *
+     * @return array<int, array>|null null bila halaman pertama gagal dibaca
+     */
+    /**
+     * Daftar percakapan pribadi dari wa-api (200 terbaru), di-cache 15 detik
+     * per API key seperti jendela arsip. `null` bila gagal dibaca: daftar
+     * inbox tetap tampil dari jendela arsip saja.
+     */
+    private function daftarPercakapan(Request $request, WaApiClient $klien): ?array
+    {
+        $kunciCache = 'wa_inbox_percakapan:'.hash('sha256', trim((string) $request->header('X-API-Key', '')));
+        $tersimpan = Cache::get($kunciCache);
+        if (is_array($tersimpan)) {
+            return $tersimpan;
+        }
+
+        $hasil = $klien->percakapanPribadi(200);
+        if ($hasil === null || ! is_array($hasil['conversations'] ?? null)) {
+            return null;
+        }
+
+        Cache::put($kunciCache, $hasil['conversations'], now()->addSeconds(15));
+
+        return $hasil['conversations'];
+    }
+
+    private function jendelaMasuk(Request $request, WaApiClient $klien, string $sessionId): ?array
+    {
+        $kunciCache = 'wa_inbox_masuk:'.hash('sha256', trim((string) $request->header('X-API-Key', ''))).':'.$sessionId;
+        $tersimpan = Cache::get($kunciCache);
+        if (is_array($tersimpan)) {
+            return $tersimpan;
+        }
+
+        $baris = [];
+        for ($halaman = 1; $halaman <= InboxHistory::BATAS_HALAMAN_MASUK; $halaman++) {
+            $hasil = $klien->masukPribadi($halaman, 200, $sessionId !== '' ? $sessionId : null);
+            if ($hasil === null) {
+                if ($halaman === 1) {
+                    return null;
+                }
+                break;
+            }
+
+            $batch = is_array($hasil['messages'] ?? null) ? $hasil['messages'] : [];
+            foreach ($batch as $satu) {
+                if (is_array($satu)) {
+                    unset($satu['raw']);
+                    $baris[] = $satu;
+                }
+            }
+
+            if (count($batch) < 200) {
+                break;
+            }
+        }
+
+        Cache::put($kunciCache, $baris, now()->addSeconds(15));
+
+        return $baris;
+    }
+
+    /**
+     * Penyamar token OTP untuk teks pesan masuk milik `$userId`.
+     *
+     * Arsip wa-api menyimpan teks apa adanya, termasuk token Reverse OTP yang
+     * mungkin masih berlaku. Token disamarkan sebelum sampai ke browser;
+     * `tokenDikenal()` hanya menanyakan database untuk teks yang bentuknya
+     * mirip token, jadi pesan biasa tidak menambah query.
+     *
+     * @return callable(?string): ?string
+     */
+    private function penyamar(string $userId): callable
+    {
+        return fn (?string $teks): ?string => ReverseOtp::samarkanToken(
+            $teks,
+            ReverseOtp::tokenDikenal($userId, $teks),
+        );
     }
 
     /**

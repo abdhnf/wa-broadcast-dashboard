@@ -5,7 +5,11 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 
 /**
- * Pesan masuk dari wa-api.
+ * Pesan masuk dari wa-api — ARSIP HISTORIS, tidak ditulis lagi.
+ *
+ * Sejak Inbox membaca arsip `/inbound` wa-api langsung, webhook tidak lagi
+ * menyalin pesan masuk ke tabel ini. Baris lama dibiarkan (tidak dihapus)
+ * sebagai jejak; jangan dipakai sebagai sumber data baru.
  *
  * `user_id` di sini adalah id pemilik di wa-api, bukan id user Laravel —
  * dashboard tidak punya tabel pengguna sendiri untuk CRM (gerbangnya ada di

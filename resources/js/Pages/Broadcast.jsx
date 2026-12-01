@@ -28,6 +28,7 @@ import {
   MinusSquare,
   Info,
   AlertCircle,
+  AlertTriangle,
   Check,
   Radio,
   X,
@@ -39,6 +40,7 @@ import {
 import { Button } from '../components/ui/Button';
 import { Badge } from '../components/ui/Badge';
 import { Progress } from '../components/ui/Progress';
+import { Switch } from '../components/ui/Switch';
 import {
   Dialog,
   DialogContent,
@@ -54,11 +56,10 @@ import {
   pauseBatch,
   resumeBatch,
   fetchBatchStatus,
-  fetchBatchApproval,
-  approveBatchRecipients,
-  revokeBatchApproval,
-  fetchAntiBanStatus,
+  fetchBatchSummary,
+  fetchAntiBanSettings,
   updateAntiBanPreset,
+  updateAntiBanSettings,
   fetchMessages,
   fetchQueueStatus,
   pauseQueue,
@@ -93,16 +94,156 @@ const QUEUE_STARTABLE_STATUSES = ['queued', 'pending'];
 const QUEUE_CANCELLABLE_STATUSES = ['queued', 'pending', 'pacing'];
 const QUEUE_PAGE_SIZE = 50;
 
+/** 7 -> "07.00" (jam kirim wa-api berupa jam bulat, zona WIB). */
+const jamLabel = (h) => `${String(h).padStart(2, '0')}.00`;
+
+/** Jam status untuk sel tabel antrean: waktu status ini dicatat, atau update terakhir. */
+function waktuStatus(item) {
+  const live = item.liveData;
+  const t = live?.statusTimes?.[item.status] || live?.updatedAt || live?.timestamp;
+  if (!t) return null;
+  const d = new Date(typeof t === 'number' ? t : String(t));
+  if (Number.isNaN(d.getTime())) return null;
+  const hariIni = d.toDateString() === new Date().toDateString();
+  return {
+    singkat: hariIni
+      ? d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })
+      : d.toLocaleString('id-ID', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }),
+    lengkap: d.toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'medium' }),
+  };
+}
+
+const GAYA_STATUS = {
+  draft: { ikon: Clock, warna: 'text-ink-muted' },
+  queued: { ikon: Clock, warna: 'text-ink-muted' },
+  pending: { ikon: Clock, warna: 'text-honey' },
+  pacing: { ikon: Clock, warna: 'text-indigo-600 dark:text-indigo-400' },
+  sending: { ikon: Send, warna: 'text-cyan-600 dark:text-cyan-400' },
+  sent: { ikon: CheckCircle2, warna: 'text-brand-deep' },
+  delivered: { ikon: CheckCircle2, warna: 'text-brand-deep' },
+  read: { ikon: CheckCircle2, warna: 'text-brand-deep' },
+  cancelled: { ikon: XCircle, warna: 'text-ink-muted' },
+  failed: { ikon: AlertCircle, warna: 'text-clay' },
+  invalid_number: { ikon: AlertCircle, warna: 'text-clay' },
+  not_registered: { ikon: AlertCircle, warna: 'text-clay' },
+};
+
 /**
- * batchId kanonik untuk sebuah kampanye.
+ * Sel "Status" tabel antrean: satu baris (ikon, label, jam), ditambah alasan
+ * gagal/batal atau hitung mundur jeda pacing di baris kedua bila ada.
+ */
+function SelStatus({ item, sekarangServer }) {
+  const gaya = GAYA_STATUS[item.status] || GAYA_STATUS.queued;
+  const Ikon = gaya.ikon;
+  const live = item.liveData;
+  const waktu = item.status === 'draft' || item.status === 'pacing' ? null : waktuStatus(item);
+  const alasan = live?.errorDetail || item.error;
+  const bermasalah = QUEUE_FAILURE_STATUSES.includes(item.status) || item.status === 'cancelled';
+
+  let jeda = null;
+  if (item.status === 'pacing') {
+    const sisa = sisaJedaDetik(live, sekarangServer);
+    const total = Number(live?.jitterDelayMs) / 1000;
+    if (sisa !== null && total > 0) {
+      jeda = { sisa, persen: Math.min(100, Math.max(0, ((total - sisa) / total) * 100)), total };
+    } else if (total > 0) {
+      jeda = { sisa: null, persen: null, total };
+    }
+  }
+
+  return (
+    <div className="min-w-0">
+      <div className={`flex items-center gap-1.5 text-[11px] font-medium whitespace-nowrap ${gaya.warna}`}>
+        <Ikon
+          className={`w-3.5 h-3.5 shrink-0 ${item.status === 'pacing' ? 'animate-spin [animation-duration:3s]' : ''} ${
+            item.status === 'sending' ? 'animate-pulse' : ''
+          }`}
+          aria-hidden="true"
+        />
+        <span>
+          {item.status === 'pacing' && jeda?.sisa === 0 ? 'Mengirim…' : statusLabel(item.status)}
+        </span>
+        {jeda && jeda.sisa > 0 && <span className="font-mono">{jeda.sisa} dtk</span>}
+        {jeda && jeda.sisa === null && <span className="font-mono">{jeda.total.toFixed(0)} dtk</span>}
+        {waktu && (
+          <span className="font-normal text-[10px] text-ink-faint" title={waktu.lengkap}>
+            {waktu.singkat}
+          </span>
+        )}
+      </div>
+      {jeda && jeda.persen !== null && (
+        <div
+          className="mt-1 h-1 w-24 rounded-full bg-line overflow-hidden"
+          role="progressbar"
+          aria-label="Sisa jeda sebelum dikirim"
+          aria-valuenow={Math.round(jeda.persen)}
+          aria-valuemin={0}
+          aria-valuemax={100}
+        >
+          <div className="h-full bg-indigo-500 transition-[width] duration-1000 ease-linear" style={{ width: `${jeda.persen}%` }} />
+        </div>
+      )}
+      {bermasalah && alasan && (
+        <div className="text-[10px] text-ink-faint truncate max-w-[220px]" title={alasan}>
+          {alasan}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Tombol ikon aksi baris antrean. */
+function TombolAksi({ label, onClick, disabled, sibuk, ikon: Ikon, nada, putar }) {
+  const NADA = {
+    brand: 'text-brand-deep hover:bg-brand-wash border-brand-line',
+    clay: 'text-clay-deep hover:bg-clay-wash border-clay-line',
+    honey: 'text-honey hover:bg-honey-wash border-honey-line',
+    netral: 'text-ink-faint hover:text-clay hover:bg-clay-wash border-transparent',
+  };
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      title={label}
+      aria-label={label}
+      className={`h-7 w-7 inline-flex items-center justify-center rounded-md border transition cursor-pointer disabled:opacity-50 ${NADA[nada]}`}
+    >
+      <Ikon className={`w-3.5 h-3.5 ${sibuk ? (putar ? 'animate-spin' : 'animate-pulse') : ''}`} aria-hidden="true" />
+    </button>
+  );
+}
+
+/** Satu kartu di panel "Aturan anti-ban" tampilan antrean. */
+function KartuAturan({ judul, nilai, catatan, peringatan, children }) {
+  return (
+    <div className={`rounded-lg border p-2.5 min-w-0 ${peringatan ? 'border-honey-line bg-honey-wash' : 'border-line bg-surface'}`}>
+      <div className="text-[10px] font-medium text-ink-muted">{judul}</div>
+      <div className={`text-sm font-semibold font-mono ${peringatan ? 'text-honey' : 'text-ink'}`}>{nilai}</div>
+      {catatan && <div className={`text-[10px] mt-0.5 ${peringatan ? 'text-honey' : 'text-ink-faint'}`}>{catatan}</div>}
+      {children}
+    </div>
+  );
+}
+
+/** Sisa detik jeda pacing; null bila data tidak cukup. */
+function sisaJedaDetik(live, sekarangServer) {
+  const mulai = Number(live?.pacingSince);
+  const jeda = Number(live?.jitterDelayMs);
+  if (!mulai || !jeda || !sekarangServer) return null;
+  return Math.max(0, Math.ceil((mulai + jeda - sekarangServer) / 1000));
+}
+
+/**
+ * batchId kanonik untuk sebuah broadcast.
  *
- * Kampanye lama (dibuat sebelum kolom batch_id terisi) tidak punya batchId,
- * sehingga penyerahan memakai `camp_<id>` sementara kontrol kampanye memakai
- * null — tombol Jeda/Stop dan whitelist jadi tidak mengenai kampanye yang
+ * Broadcast lama (dibuat sebelum kolom batch_id terisi) tidak punya batchId,
+ * sehingga penyerahan memakai `camp_<id>` sementara kontrol broadcast memakai
+ * null — tombol Jeda/Stop jadi tidak mengenai broadcast yang
  * sedang berjalan. Semua jalur wajib memakai helper ini.
  *
  * Fallback `camp_<id>` dipilih karena itu nilai yang SUDAH tersimpan di gateway
- * untuk kampanye lama (mis. `camp_7`), jadi riwayat pengiriman tidak terputus.
+ * untuk broadcast lama (mis. `camp_7`), jadi riwayat pengiriman tidak terputus.
  */
 const resolveBatchId = (campaign) =>
   campaign?.batchId || (campaign?.id != null ? `camp_${campaign.id}` : null);
@@ -113,7 +254,7 @@ const resolveBatchId = (campaign) =>
  * `POST /batches/:id/clear` di wa-api hanya mengosongkan antrean blast di
  * memori. Dua jenis pesan lolos darinya:
  *   - pesan yang sedang `pacing` (jeda aman sampai 60 detik) — tetap terkirim;
- *   - pesan kampanye berprioritas tinggi, yang berada di antrean prioritas.
+ *   - pesan broadcast berprioritas tinggi, yang berada di antrean prioritas.
  * Stop satuan (`POST /messages/:id/cancel`) menangani keduanya, termasuk
  * penandaan pesan pacing supaya dibuang tepat sebelum dikirim.
  *
@@ -122,7 +263,7 @@ const resolveBatchId = (campaign) =>
  * membatalkan apa pun, supaya pesan yang menolak dibatalkan tidak membuat loop.
  */
 async function cancelBatchLeftovers(batchId, reason) {
-  const MAX_ROUNDS = 25; // 25 x 200 = 5000, batas antrean kampanye
+  const MAX_ROUNDS = 25; // 25 x 200 = 5000, batas antrean broadcast
   const result = { cancelled: 0, failed: 0 };
   const rejected = new Set();
   for (let round = 0; round < MAX_ROUNDS; round += 1) {
@@ -152,7 +293,7 @@ async function cancelBatchLeftovers(batchId, reason) {
   return result;
 }
 
-// Penyerahan antrean kampanye ke gateway.
+// Penyerahan antrean broadcast ke gateway.
 //   true  -> satu request per 500 penerima lewat POST /messages/send-bulk (payload
 //            per penerima), sehingga tab boleh ditutup begitu request selesai.
 //   false -> jalur lama: satu request per penerima dengan worker pool paralel.
@@ -182,7 +323,7 @@ async function runConcurrentPool(items, limit, workerFn, shouldStop) {
 }
 
 /**
- * Hitung metrik dan status turunan kampanye secara reaktif mengikuti isi antreannya.
+ * Hitung metrik dan status turunan broadcast secara reaktif mengikuti isi antreannya.
  */
 function getCampaignStats(camp) {
   const queue = Array.isArray(camp?.queue)
@@ -267,25 +408,27 @@ function getCampaignStats(camp) {
 }
 
 export function BroadcastPage({ groups, templates, sessions, contacts = [], launchGroup, onLaunchConsumed, onSessionsRefresh, campaigns: initialCampaigns, onCampaignCreate, onCampaignUpdate, onCampaignDelete }) {
-  // Daftar kampanye berasal dari tabel `wa_campaigns` (MySQL, lewat app.jsx),
-  // bukan lagi array di dalam memori komponen. Jadi kampanye yang dibuat di sini
+  // Daftar broadcast berasal dari tabel `wa_campaigns` (MySQL, lewat app.jsx),
+  // bukan lagi array di dalam memori komponen. Jadi broadcast yang dibuat di sini
   // tetap ada setelah halaman di-refresh atau dibuka dari perangkat lain.
   const campaigns = initialCampaigns || [];
   const [subView, setSubView] = useState('campaigns'); // 'campaigns' | 'queue'
   const [selectedCampaign, setSelectedCampaign] = useState(null);
 
-  // Kampanye di wa-api hanya terlihat sebagai kumpulan pesan ber-batch_id.
+  // Broadcast di wa-api hanya terlihat sebagai kumpulan pesan ber-batch_id.
   // User harus memilih batch (mis. dari Dashboard) untuk dipantau di sini.
   const [batchId, setBatchId] = useState('');
   const [queueStatusFilter, setQueueStatusFilter] = useState('all');
-  // Whitelist penerima kampanye (contactGraph). Sumber kebenaran tetap di gateway;
-  // state ini hanya cermin untuk ditampilkan.
-  const [batchApproval, setBatchApproval] = useState(null); // { batchId, count, recipients }
-  const [whitelistBusy, setWhitelistBusy] = useState(false);
   const [queueSearch, setQueueSearch] = useState('');
   const [queuePage, setQueuePage] = useState(1);
 
   const [queueMessages, setQueueMessages] = useState([]);
+  /**
+   * Ringkasan broadcast dari `GET /batches/:id/summary`: hitungan per status
+   * atas SELURUH pesan batch dan daftar penerima tanpa payload. Dipakai untuk
+   * statistik dan status selesai; `queueMessages` hanya halaman tabel.
+   */
+  const [batchSummary, setBatchSummary] = useState(null);
   const [queueTotal, setQueueTotal] = useState(0);
   const [queuePaused, setQueuePaused] = useState(false);
   /**
@@ -307,7 +450,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
   // Form State Setup Campaign
   const [isWizardOpen, setIsWizardOpen] = useState(false);
   const [wizardStep, setWizardStep] = useState(1); // Step 1: Audiens | Step 2: Pesan & Template | Step 3: Pengirim & Pacing
-  const [editingCampaign, setEditingCampaign] = useState(null); // Kampanye yang sedang diedit
+  const [editingCampaign, setEditingCampaign] = useState(null); // Broadcast yang sedang diedit
   const [campaignName, setCampaignName] = useState('');
   const [targetType, setTargetType] = useState('group'); // 'group' | 'tag'
   const [selectedGroup, setSelectedGroup] = useState('');
@@ -319,12 +462,14 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
   const [manualMessage, setManualMessage] = useState('');
   const manualTextareaRef = useRef(null);
   const [selectedSessionId, setSelectedSessionId] = useState('auto_rotate'); // Default: Auto Rotate
-  const [campaignPriority, setCampaignPriority] = useState('normal'); // 'normal' | 'high'
+  // Penerima sudah setuju dihubungi (opt-in). Diteruskan ke send-bulk sebagai `optIn`;
+  // tanpa itu preset broadcast wa-api memakai anggaran kontak baru yang lebih kecil.
+  const [campaignOptIn, setCampaignOptIn] = useState(false);
   const [formError, setFormError] = useState('');
   const [creating, setCreating] = useState(false);
 
-  // Sumber antrean kampanye dibaca dari tabel `wa_campaigns.queue` (kolom JSON)
-  // lewat app.jsx. wa-api tidak punya konsep "kampanye", jadi daftar nomor harus
+  // Sumber antrean broadcast dibaca dari tabel `wa_campaigns.queue` (kolom JSON)
+  // lewat app.jsx. wa-api tidak punya konsep "broadcast", jadi daftar nomor harus
   // disimpan di sisi dashboard -- kalau hanya di memori, nomor hilang begitu
   // halaman di-refresh dan blast berikutnya mengirim ke antrean kosong.
   const [recipientQueue, setRecipientQueue] = useState([]);
@@ -348,6 +493,19 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
   const [loadingAntiban, setLoadingAntiban] = useState(false);
   const [updatingAntiban, setUpdatingAntiban] = useState(false);
   const [antibanFeedback, setAntibanFeedback] = useState(null);
+  /**
+   * Setelan anti-ban sesi pengirim dari `GET /sessions/:id/antiban/settings`:
+   * batas kirim + pemakaian, kuota kontak baru, jam kirim (bypass, jendela
+   * khusus), warm-up, dan `izin`. Ditampilkan supaya broadcast yang lama di
+   * status antre punya penjelasan, dan jam kirim bisa diatur dari sini.
+   */
+  const [antibanInfo, setAntibanInfo] = useState(null);
+  const [antibanSessionId, setAntibanSessionId] = useState(null);
+  const [savingJamKirim, setSavingJamKirim] = useState(false);
+  const [isBypassConfirmOpen, setIsBypassConfirmOpen] = useState(false);
+  const [jamKirimForm, setJamKirimForm] = useState(null); // { mulai, selesai } saat modal Atur terbuka
+  // loadQueueStatus didefinisikan jauh di bawah; ref ini dipakai handler jam kirim.
+  const loadQueueStatusRef = useRef(null);
 
   // Sesi target yang diatur preset anti-ban nya
   const targetAntibanSession = useMemo(() => {
@@ -361,15 +519,23 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     return null; // Mode Auto-Rotate
   }, [activeSessionId, selectedCampaign?.sessionUsed, sessions]);
 
+  /** Sesi yang terkena perubahan setelan: sesi target, atau semua sesi terhubung di Auto-Rotate. */
+  const sesiSasaranAntiban = useCallback(() => {
+    if (targetAntibanSession) return [targetAntibanSession];
+    return (sessions || []).filter((s) => s.status === 'connected');
+  }, [targetAntibanSession, sessions]);
+
   const loadAntibanStatus = useCallback(async () => {
     const sessId = targetAntibanSession?.id || sessions?.find((s) => s.status === 'connected')?.id;
     if (!sessId) return;
     try {
       setLoadingAntiban(true);
-      const res = await fetchAntiBanStatus(sessId);
-      if (res?.antiBan?.preset) {
-        setActiveAntibanPreset(res.antiBan.preset);
+      const res = await fetchAntiBanSettings(sessId);
+      if (res?.preset) {
+        setActiveAntibanPreset(res.preset);
       }
+      setAntibanInfo(res || null);
+      setAntibanSessionId(sessId);
     } catch {
       // abaikan bila sesi belum merespons
     } finally {
@@ -380,6 +546,78 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
   useEffect(() => {
     void loadAntibanStatus();
   }, [loadAntibanStatus]);
+
+  // Pemakaian kuota dan jam kirim berubah seiring pengiriman; cukup disegarkan
+  // tiap menit selama tabel antrean terbuka.
+  useEffect(() => {
+    if (subView !== 'queue') return undefined;
+    const timer = setInterval(() => void loadAntibanStatus(), 60000);
+    return () => clearInterval(timer);
+  }, [subView, loadAntibanStatus]);
+
+  /**
+   * Terapkan perubahan jam kirim ke sesi sasaran. wa-api melepas jeda jam
+   * kirim yang sedang berjalan supaya setelan baru langsung dinilai ulang.
+   */
+  const terapkanJamKirim = async (jamKirim, pesanSukses) => {
+    const sasaran = sesiSasaranAntiban();
+    if (sasaran.length === 0) {
+      setAntibanFeedback({ type: 'error', text: 'Tidak ada sesi WhatsApp yang sedang terhubung.' });
+      return false;
+    }
+    setSavingJamKirim(true);
+    setAntibanFeedback(null);
+    try {
+      await Promise.all(sasaran.map((s) => updateAntiBanSettings(s.id, { jamKirim })));
+      setAntibanFeedback({
+        type: 'success',
+        text: sasaran.length > 1 ? `${pesanSukses} (${sasaran.length} sesi Auto-Rotate).` : `${pesanSukses} (${sasaran[0].name}).`,
+      });
+      setTimeout(() => setAntibanFeedback(null), 5000);
+      await loadAntibanStatus();
+      void loadQueueStatusRef.current?.();
+      return true;
+    } catch (err) {
+      setAntibanFeedback({ type: 'error', text: `Gagal mengubah jam kirim: ${err?.message || 'Error'}` });
+      return false;
+    } finally {
+      setSavingJamKirim(false);
+    }
+  };
+
+  const handleToggleJamKirimBypass = async (aktif) => {
+    if (aktif) {
+      // Menyalakan bypass selalu lewat konfirmasi.
+      setIsBypassConfirmOpen(true);
+      return;
+    }
+    await terapkanJamKirim({ bypass: false }, 'Jam kirim kembali berlaku');
+  };
+
+  const handleConfirmBypass = async () => {
+    const ok = await terapkanJamKirim({ bypass: true }, 'Jam kirim diabaikan untuk broadcast');
+    if (ok) setIsBypassConfirmOpen(false);
+  };
+
+  const handleOpenJamKirimForm = () => {
+    const j = antibanInfo?.jamKirim?.jendela || antibanInfo?.jamKirim?.jendelaPreset || { mulai: 7, selesai: 21 };
+    setJamKirimForm({ mulai: j.mulai, selesai: j.selesai });
+  };
+
+  const handleSaveJamKirimForm = async (ikutPreset = false) => {
+    if (!jamKirimForm) return;
+    const mulai = Number(jamKirimForm.mulai);
+    const selesai = Number(jamKirimForm.selesai);
+    if (!ikutPreset && !(mulai >= 0 && mulai <= 23 && selesai >= 1 && selesai <= 24 && selesai > mulai)) {
+      setAntibanFeedback({ type: 'error', text: 'Jam selesai harus lebih besar dari jam mulai (0-24).' });
+      return;
+    }
+    const ok = await terapkanJamKirim(
+      { jendela: ikutPreset ? null : { mulai, selesai } },
+      ikutPreset ? 'Jam kirim kembali mengikuti preset' : `Jam kirim diubah ke ${jamLabel(mulai)}-${jamLabel(selesai)}`
+    );
+    if (ok) setJamKirimForm(null);
+  };
 
   const handleChangeAntibanPreset = async (newPreset) => {
     if (!newPreset || newPreset === activeAntibanPreset) return;
@@ -519,14 +757,14 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     setCampaignName(`Blast ${launchGroup}`);
     setSelectedGroup(launchGroup);
     setSelectedTemplate('');
-    setCampaignPriority('normal');
+    setCampaignOptIn(false);
     setWizardStep(1);
     setFormError('');
     setIsWizardOpen(true);
     onLaunchConsumed?.();
   }, [launchGroup, onLaunchConsumed]);
 
-  // Deteksi kampanye yang penyerahannya terhenti sebelum tuntas (misal tab tertutup)
+  // Deteksi broadcast yang penyerahannya terhenti sebelum tuntas (misal tab tertutup)
   const interruptedCampaigns = useMemo(() => {
     return (campaigns || []).filter((camp) => {
       if (camp.status !== 'in_progress' && camp.status !== 'paused') return false;
@@ -539,7 +777,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     });
   }, [campaigns]);
 
-  // Dialog konfirmasi prompt resume saat pertama kali membuka halaman dan ada kampanye terhenti
+  // Dialog konfirmasi prompt resume saat pertama kali membuka halaman dan ada broadcast terhenti
   useEffect(() => {
     if (hasCheckedResumePrompt || sending) return;
     if (interruptedCampaigns.length > 0) {
@@ -574,9 +812,9 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
   }, [campaigns, selectedCampaign?.id, sending]);
 
   /**
-   * Simpan antrean kampanye ke MySQL.
+   * Simpan antrean broadcast ke MySQL.
    *
-   * wa-api tidak mengenal konsep "kampanye", jadi daftar nomor harus hidup di
+   * wa-api tidak mengenal konsep "broadcast", jadi daftar nomor harus hidup di
    * dashboard. State lokal diperbarui dulu supaya UI tetap responsif, lalu
    * perubahannya diteruskan ke app.jsx yang menyimpannya ke tabel `wa_campaigns`.
    */
@@ -593,7 +831,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     }
   };
 
-  // Handler Buka Antrean Kampanye Tertentu
+  // Handler Buka Antrean Broadcast Tertentu
   const handleOpenQueueView = (camp) => {
     setSelectedCampaign(camp);
     setRecipientQueue(camp?.queue || []);
@@ -610,13 +848,13 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
   };
 
   /**
-   * Handler Buat Kampanye Baru.
+   * Handler Buat Broadcast Baru.
    *
-   * Kampanye ditulis ke tabel `wa_campaigns` lewat app.jsx, dan antrean awalnya
+   * Broadcast ditulis ke tabel `wa_campaigns` lewat app.jsx, dan antrean awalnya
    * diisi dari daftar kontak segmen yang dipilih (kalau ada). Kalau segmen masih
-   * kosong, kampanye tetap dibuat dan pengguna menambah nomor secara manual.
+   * kosong, broadcast tetap dibuat dan pengguna menambah nomor secara manual.
    */
-  // Handler Buka Modal Edit Kampanye (Hanya untuk kampanye yang belum 'completed')
+  // Handler Buka Modal Edit Broadcast (Hanya untuk broadcast yang belum 'completed')
   const handleOpenEditCampaign = (camp, e) => {
     e?.stopPropagation();
     if (camp.status === 'completed') return;
@@ -640,7 +878,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     setSelectedTemplate(camp.templateId || '');
     setManualMessage(camp.messageContent || '');
 
-    setCampaignPriority(camp.priority || 'normal');
+    setCampaignOptIn(Boolean(camp.optIn));
     setSelectedSessionId(
       camp.sessionUsed === 'Auto-Rotate Pool' || !camp.sessionUsed ? 'auto_rotate' : (
         sessions?.find((s) => s.name === camp.sessionUsed || s.id === camp.sessionUsed)?.id || camp.sessionUsed
@@ -697,7 +935,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     setCreating(true);
     try {
       if (editingCampaign) {
-        // Mode Update Kampanye
+        // Mode Update Broadcast
         const updatedFields = {
           name: campaignName.trim(),
           groupName: targetType === 'group' ? selectedGroup : `Tag: ${selectedTags.join(', ')}`,
@@ -708,7 +946,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
           messageSource: isManual ? 'manual' : 'template',
           messageContent: finalMessageContent,
           sessionUsed: sessionLabel,
-          priority: campaignPriority,
+          optIn: campaignOptIn,
         };
         await onCampaignUpdate?.(editingCampaign.id, updatedFields);
         if (selectedCampaign?.id === editingCampaign.id) {
@@ -722,10 +960,10 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
         setSelectedGroup('');
         setSelectedTags([]);
         setTagSelectionType('single');
-        setCampaignPriority('normal');
+        setCampaignOptIn(false);
         setIsWizardOpen(false);
       } else {
-        // Mode Buat Kampanye Baru - gunakan batchId unik agar terisolasi dari kampanye lain
+        // Mode Buat Broadcast Baru - gunakan batchId unik agar terisolasi dari broadcast lain
         const newBatchId = `cmp_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
         const seed = resolvedTargetMembers.map((c, i) => ({
           id: `q_${Date.now()}_${i}`,
@@ -751,7 +989,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
           messageSource: isManual ? 'manual' : 'template',
           messageContent: finalMessageContent,
           sessionUsed: sessionLabel,
-          priority: campaignPriority,
+          optIn: campaignOptIn,
           totalRecipients: seed.length,
           status: 'idle',
           campaignId: newBatchId,
@@ -770,7 +1008,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
         setSelectedGroup('');
         setSelectedTags([]);
         setTagSelectionType('single');
-        setCampaignPriority('normal');
+        setCampaignOptIn(false);
         setIsWizardOpen(false);
         setSelectedCampaign(created);
         setRecipientQueue(created.queue || []);
@@ -824,7 +1062,6 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
             mediaUrl: tpl.mediaUrl,
             fileName: tpl.fileName || undefined,
             caption: rendered,
-            priority: selectedCampaign?.priority || 'normal',
             batchId: resolveBatchId(selectedCampaign) || undefined,
           });
         } else {
@@ -832,7 +1069,6 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
             sessionId: activeSessionId,
             to: item.phone,
             text: rendered,
-            priority: selectedCampaign?.priority || 'normal',
             batchId: resolveBatchId(selectedCampaign) || undefined,
           });
         }
@@ -846,6 +1082,8 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
         return q;
       });
       persistQueue(nextQueue);
+      // Muat ulang: summary batch tidak lagi `done`, polling otomatis hidup lagi.
+      void loadLiveQueueRef.current?.();
     } catch (err) {
       alert(`Gagal retry pengiriman: ${err.message}`);
     } finally {
@@ -884,7 +1122,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
   /**
    * Start satuan: kirim pesan ini sekarang, mendahului antrean.
    *
-   * Lolos dari jeda kampanye maupun jeda sesi, tetapi guard anti-ban dan jeda
+   * Lolos dari jeda broadcast maupun jeda sesi, tetapi guard anti-ban dan jeda
    * aman tetap berlaku — bila guard menahannya, pesan kembali ke depan antrean
    * dan statusnya tetap `queued`.
    */
@@ -903,7 +1141,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
   const handleCancelRecipient = (item) => runRowAction(item, 'cancel', async () => {
     await cancelMessage(
       item.messageId,
-      `Dihentikan dari kampanye "${selectedCampaign?.name || ''}"`
+      `Dihentikan dari broadcast "${selectedCampaign?.name || ''}"`
     );
     persistQueue(
       recipientQueue.map((q) => (q.phone === item.phone ? { ...q, status: 'cancelled' } : q))
@@ -978,7 +1216,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
       ? 'idle'
       : targetCampaign.status;
 
-    // Jika kampanye yang dipilih sama dengan kampanye aktif di subview antrean
+    // Jika broadcast yang dipilih sama dengan broadcast aktif di subview antrean
     if (!selectedCampaign || selectedCampaign.id === targetCampaign.id) {
       setRecipientQueue(nextQueue);
       setSelectedCampaign({
@@ -1003,7 +1241,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
   };
 
   /**
-   * Muat seluruh kontak segmen kampanye ke antrean sekaligus.
+   * Muat seluruh kontak segmen broadcast ke antrean sekaligus.
    * Nomor duplikat dilewati supaya tidak dobel kirim.
    */
   const handleLoadSegmentContacts = () => {
@@ -1068,7 +1306,16 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
       return;
     }
 
-    // Pastikan kampanye punya batchId unik yang konsisten
+    // Berkas di penyimpanan sementara wa-api sudah/akan terhapus: seluruh
+    // penerima akan gagal menerima media. Lebih baik berhenti di sini.
+    if (tpl.messageType === 'media' && tpl.mediaEphemeral) {
+      setQueueError(
+        `Media template "${tpl.title}" masih di penyimpanan sementara wa-api dan sudah kedaluwarsa. Unggah ulang berkasnya di menu Template, lalu mulai lagi.`
+      );
+      return;
+    }
+
+    // Pastikan broadcast punya batchId unik yang konsisten
     const activeBatchId = resolveBatchId(selectedCampaign);
     isPausedRef.current = false;
     isStoppedRef.current = false;
@@ -1077,7 +1324,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     setBlastProgress({ total: targets.length, current: 0, ok: 0, fail: 0 });
     setQueueError('');
 
-    // Status kampanye aktif seketika menjadi in_progress
+    // Status broadcast aktif seketika menjadi in_progress
     const startingCamp = {
       ...selectedCampaign,
       batchId: activeBatchId,
@@ -1131,7 +1378,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
         return { mode: 'text', to: item.phone, text: rendered };
       });
 
-      const enqueuePriority = selectedCampaign?.priority || campaignPriority || 'normal';
+      const enqueueOptIn = Boolean(selectedCampaign?.optIn ?? campaignOptIn);
 
       for (let offset = 0; offset < payloads.length; offset += BULK_CHUNK_SIZE) {
         if (isPausedRef.current || isStoppedRef.current) break;
@@ -1141,7 +1388,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
           const res = await sendBulkMessages({
             sessionId: activeSessionId,
             batchId: activeBatchId,
-            priority: enqueuePriority,
+            optIn: enqueueOptIn,
             messages: slice,
           });
 
@@ -1204,7 +1451,6 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                   mediaUrl: tpl.mediaUrl,
                   fileName: tpl.fileName || undefined,
                   caption: rendered,
-                  priority: selectedCampaign?.priority || campaignPriority || 'normal',
                   batchId: activeBatchId,
                 })
               : tpl.messageType === 'location'
@@ -1215,14 +1461,12 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                     longitude: tpl.location?.longitude,
                     name: tpl.location?.name,
                     address: tpl.location?.address,
-                    priority: selectedCampaign?.priority || campaignPriority || 'normal',
                     batchId: activeBatchId,
                   })
                 : await sendText({
                     sessionId: activeSessionId,
                     to: item.phone,
                     text: rendered,
-                    priority: selectedCampaign?.priority || campaignPriority || 'normal',
                     batchId: activeBatchId,
                   });
 
@@ -1260,7 +1504,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     });
 
     // Setelah seluruh target di-enqueue ke wa-api, pesan sedang diproses oleh gateway
-    // Kampanye tetap in_progress (atau paused jika dijeda), bukan langsung completed.
+    // Broadcast tetap in_progress (atau paused jika dijeda), bukan langsung completed.
     let finalStatus = 'in_progress';
     if (isStoppedRef.current) {
       finalStatus = 'completed';
@@ -1304,10 +1548,19 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
 
   const mergedQueue = useMemo(() => {
     // Status live wa-api dipetakan per nomor yang sudah dinormalisasi
+    // Detail halaman tabel (daftar lite) diutamakan; nomor di luar halaman
+    // memakai baris summary (id, status, sesi, error) supaya filter status dan
+    // tombol Retry/Start/Stop tetap benar di semua halaman.
     const liveMap = new Map();
+    (batchSummary?.recipients || []).forEach((r) => {
+      const key = normalizePhone(r.to);
+      if (key) liveMap.set(key, r);
+    });
+    const pageSeen = new Set();
     queueMessages.forEach((m) => {
       const key = normalizePhone(m.to);
-      if (key && !liveMap.has(key)) {
+      if (key && !pageSeen.has(key)) {
+        pageSeen.add(key);
         liveMap.set(key, m);
       }
     });
@@ -1386,7 +1639,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
         canCancel,
       };
     });
-  }, [selectedCampaign, recipientQueue, queueMessages, sending, contacts]);
+  }, [selectedCampaign, recipientQueue, queueMessages, batchSummary, sending, contacts]);
 
   const failedItems = useMemo(() => {
     return mergedQueue.filter((i) => i.canRetry);
@@ -1424,7 +1677,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
   }, [mergedQueue, queueStatusFilter, queueSearch]);
 
   // Ringkasan ini mengikuti FILTER tabel (status + pencarian), jadi angkanya
-  // sengaja mewakili apa yang sedang tampil — bukan total kampanye.
+  // sengaja mewakili apa yang sedang tampil — bukan total broadcast.
   const draftCount = filteredUnifiedQueue.filter((i) => i.status === 'draft').length;
   // `queued` ikut dihitung: pesan yang tertahan di antrean gateway belum
   // terkirim, jadi tidak boleh hilang dari angka "menunggu". Sebelumnya hanya
@@ -1454,7 +1707,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     setQueuePage(1);
   }, [queueStatusFilter, queueSearch, selectedCampaign?.id]);
 
-  // Reset seleksi antrean HANYA jika berganti kampanye (bukan saat search berubah!)
+  // Reset seleksi antrean HANYA jika berganti broadcast (bukan saat search berubah!)
   useEffect(() => {
     setSelectedQueueIds([]);
   }, [selectedCampaign?.id]);
@@ -1542,6 +1795,19 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     return total / withDelay.length / 1000;
   }, [queueMessages]);
 
+  // Hitung mundur jeda pacing per detik. Jam acuan = jam server (selisihnya
+  // dari `serverNow` daftar pesan), supaya jam browser yang meleset tidak
+  // membuat hitungan salah. Detak hanya berjalan bila ada pesan yang pacing.
+  const serverOffsetRef = useRef(0);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const adaPacing = queueMessages.some((m) => m.status === 'pacing' && m.pacingSince);
+  useEffect(() => {
+    if (subView !== 'queue' || !adaPacing) return undefined;
+    const t = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [subView, adaPacing]);
+  const sekarangServer = nowTick + serverOffsetRef.current;
+
   // ---------------- Live queue dari wa-api (batch yang sudah dikirim) ----------------
   // Guard ref agar tidak terjadi request ganda / loop rate limit
   const inFlightRef = useRef(false);
@@ -1550,11 +1816,6 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
   const loadLiveQueue = useCallback(async () => {
     if (inFlightRef.current) return;
     if (Date.now() < backoffUntilRef.current) return;
-    if (pagePhones.length === 0) {
-      setQueueMessages([]);
-      setQueueTotal(0);
-      return;
-    }
 
     const campBatchId = resolveBatchId(selectedCampaign);
     const isCampActiveOrStarted = selectedCampaign && (
@@ -1565,11 +1826,12 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
       Number(selectedCampaign.failedCount) > 0
     );
 
-    // Proteksi isolasi: Kampanye baru / idle yang belum pernah di-start tidak boleh query wa-api
-    // agar riwayat pesan nomor telepon dari kampanye terdahulu tidak bocor ke kampanye baru!
+    // Proteksi isolasi: broadcast baru / idle yang belum pernah di-start tidak boleh query wa-api
+    // agar riwayat pesan nomor telepon dari broadcast terdahulu tidak bocor ke broadcast baru!
     if (!campBatchId || !isCampActiveOrStarted) {
       setQueueMessages([]);
       setQueueTotal(0);
+      setBatchSummary(null);
       setLoadingQueue(false);
       return;
     }
@@ -1577,28 +1839,41 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     inFlightRef.current = true;
     setLoadingQueue(true);
     try {
-      const [msgRes, batchStatus] = await Promise.all([
-        fetchMessages('all', {
-          limit: QUEUE_PAGE_SIZE,
-          batchId: campBatchId,
-          phones: pagePhones,
-        }),
-        fetchBatchStatus(campBatchId).catch(() => null),
+      // Dua permintaan per siklus, berapa pun jumlah penerimanya:
+      // - summary: status seluruh penerima + status jeda batch (dari SQL);
+      // - daftar lite: detail baris di halaman tabel (jeda pacing, waktu status).
+      const [summary, msgRes] = await Promise.all([
+        fetchBatchSummary(campBatchId),
+        pagePhones.length > 0
+          ? fetchMessages('all', {
+              limit: QUEUE_PAGE_SIZE,
+              batchId: campBatchId,
+              phones: pagePhones,
+              lite: true,
+            })
+          : Promise.resolve([]),
       ]);
 
       const messages = Array.isArray(msgRes) ? msgRes : (msgRes?.messages || []);
-      const total = typeof msgRes?.total === 'number' ? msgRes.total : messages.length;
-
       setQueueMessages(messages);
-      setQueueTotal(total);
-      setQueueError('');
+      if (typeof msgRes?.serverNow === 'number') {
+        serverOffsetRef.current = msgRes.serverNow - Date.now();
+      }
+      setQueueTotal(typeof summary?.total === 'number' ? summary.total : messages.length);
+      setBatchSummary(summary || null);
+      setQueueError(
+        summary?.truncated
+          ? `Broadcast ini punya ${summary.total} pesan; status per nomor hanya dibaca untuk ${summary.recipients?.length || 0} pertama.`
+          : ''
+      );
 
-      // Sinkronkan status pesan riil dari wa-api ke data antrean kampanye
-      if (messages.length > 0 && selectedCampaign) {
+      // Sinkronkan status riil SELURUH penerima (bukan hanya halaman tabel) ke data broadcast.
+      if (selectedCampaign && Array.isArray(summary?.recipients) && summary.recipients.length > 0) {
+        // Urutan summary dari lama ke baru: baris terakhir per nomor = pesan terbaru (mis. hasil retry).
         const liveMap = new Map();
-        messages.forEach((m) => {
-          const k = normalizePhone(m.to);
-          if (k && m.status) liveMap.set(k, m.status);
+        summary.recipients.forEach((r) => {
+          const k = normalizePhone(r.to);
+          if (k && r.status) liveMap.set(k, r);
         });
 
         const rawCampQueue = Array.isArray(selectedCampaign.queue)
@@ -1609,34 +1884,33 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
 
         let hasDiff = false;
         const nextQueue = rawCampQueue.map((item) => {
-          const liveSt = liveMap.get(normalizePhone(item.phone));
-          if (liveSt && liveSt !== item.status) {
+          const live = liveMap.get(normalizePhone(item.phone));
+          if (live && (live.status !== item.status || (live.id && live.id !== item.messageId))) {
             hasDiff = true;
-            return { ...item, status: liveSt };
+            return { ...item, status: live.status, messageId: live.id || item.messageId };
           }
           return item;
         });
 
-        if (hasDiff) {
-          const sCount = nextQueue.filter((i) => QUEUE_SUCCESS_STATUSES.includes(i.status)).length;
-          const fCount = nextQueue.filter((i) => QUEUE_FAILURE_STATUSES.includes(i.status)).length;
-          const allDone = nextQueue.length > 0 && nextQueue.every((i) =>
-            QUEUE_SUCCESS_STATUSES.includes(i.status) || QUEUE_FAILURE_STATUSES.includes(i.status) || QUEUE_CANCELLED_STATUSES.includes(i.status)
-          );
-          const nextCampStatus = allDone ? 'completed' : selectedCampaign.status;
+        const by = summary.byStatus || {};
+        const sCount = QUEUE_SUCCESS_STATUSES.reduce((acc, k) => acc + (Number(by[k]) || 0), 0);
+        const fCount = QUEUE_FAILURE_STATUSES.reduce((acc, k) => acc + (Number(by[k]) || 0), 0);
+        // `done` dari wa-api: tidak ada lagi pesan queued/pending/pacing/sending di batch.
+        // Draft lokal yang belum diserahkan menahan status selesai.
+        const hasLocalDraft = nextQueue.some((i) => !liveMap.has(normalizePhone(i.phone)) && (!i.status || i.status === 'draft'));
+        const allDone = Boolean(summary.done) && !hasLocalDraft && !sending;
+        const nextCampStatus = allDone && !summary.isPaused ? 'completed' : selectedCampaign.status;
+        const countsChanged = sCount !== Number(selectedCampaign.sentCount || 0) || fCount !== Number(selectedCampaign.failedCount || 0);
 
-          setSelectedCampaign((prev) =>
-            prev ? { ...prev, queue: nextQueue, sentCount: sCount, failedCount: fCount, status: nextCampStatus } : prev
-          );
-          void onCampaignUpdate?.(selectedCampaign.id, {
-            queue: nextQueue,
-            sentCount: sCount,
-            failedCount: fCount,
-            status: nextCampStatus,
-          });
+        if (hasDiff || countsChanged || nextCampStatus !== selectedCampaign.status) {
+          const patch = { sentCount: sCount, failedCount: fCount, status: nextCampStatus };
+          if (hasDiff) patch.queue = nextQueue;
+          setSelectedCampaign((prev) => (prev ? { ...prev, ...patch } : prev));
+          void onCampaignUpdate?.(selectedCampaign.id, patch);
         }
       }
 
+      const batchStatus = summary;
       if (batchStatus && typeof batchStatus.isPaused === 'boolean') {
         setQueuePaused(batchStatus.isPaused);
         if (batchStatus.isPaused && selectedCampaign && selectedCampaign.status !== 'paused') {
@@ -1658,6 +1932,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     }
   }, [
     pagePhonesKey,
+    sending,
     selectedCampaign?.batchId,
     selectedCampaign?.id,
     selectedCampaign?.status,
@@ -1668,16 +1943,41 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
   const loadLiveQueueRef = useRef(loadLiveQueue);
   loadLiveQueueRef.current = loadLiveQueue;
 
+  // Polling dipercepat selama ada pesan di halaman ini yang sedang jeda atau
+  // dikirim, supaya pergantian status terlihat tak lama setelah hitung mundur habis.
+  const adaBerjalan = queueMessages.some((m) => m.status === 'pacing' || m.status === 'sending');
+
+  // Broadcast selesai: wa-api melaporkan tidak ada lagi pesan queued/pending/
+  // pacing/sending di batch ini (summary milik batch yang sedang dibuka, bukan
+  // sisa broadcast sebelumnya). Polling berhenti; status dikirim/dibaca yang
+  // masih bisa berubah diambil lewat tombol Refresh Status. Retry, Start, atau
+  // Kirim Sisa Target membuat `done` kembali false sehingga polling hidup lagi.
+  const antreanSelesai = Boolean(
+    selectedCampaign?.status === 'completed' &&
+      !sending &&
+      batchSummary?.done === true &&
+      batchSummary?.batchId === resolveBatchId(selectedCampaign)
+  );
+  // Selama dijeda status hampir tidak berubah, jadi cukup tiap 15 detik.
+  const antreanDijeda = Boolean(queuePaused || selectedCampaign?.status === 'paused');
+  const jedaPollingMs = antreanSelesai ? null : adaBerjalan ? 2500 : antreanDijeda ? 15000 : 5000;
+
+  // Muat sekali saat antrean dibuka, broadcast berganti, atau halaman tabel berganti,
+  // termasuk untuk broadcast yang sudah selesai.
   useEffect(() => {
     if (subView !== 'queue') return;
     void loadLiveQueueRef.current();
-    const timer = setInterval(() => {
-      void loadLiveQueueRef.current();
-    }, 5000);
-    return () => clearInterval(timer);
   }, [subView, selectedCampaign?.id, pagePhonesKey]);
 
-  // Jeda/Lanjutkan antrean berbasis batchId kampanye agar tidak membekukan sesi secara global
+  useEffect(() => {
+    if (subView !== 'queue' || jedaPollingMs === null) return undefined;
+    const timer = setInterval(() => {
+      void loadLiveQueueRef.current();
+    }, jedaPollingMs);
+    return () => clearInterval(timer);
+  }, [subView, selectedCampaign?.id, pagePhonesKey, jedaPollingMs]);
+
+  // Jeda/Lanjutkan antrean berbasis batchId broadcast agar tidak membekukan sesi secara global
   const handleTogglePause = async () => {
     const isCurrentlyPaused = Boolean(queuePaused || selectedCampaign?.status === 'paused');
     const next = !isCurrentlyPaused;
@@ -1694,7 +1994,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     try {
       const campBatchId = resolveBatchId(selectedCampaign);
       if (campBatchId) {
-        if (next) await pauseBatch(campBatchId, `Kampanye "${selectedCampaign.name}" dijeda`);
+        if (next) await pauseBatch(campBatchId, `Broadcast "${selectedCampaign.name}" dijeda`);
         else await resumeBatch(campBatchId);
       } else {
         // Fallback per sesi hanya jika batchId belum terbentuk
@@ -1712,8 +2012,8 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
 
       // Jika dilanjutkan (resume), gateway wa-api sudah memegang antrean batch dan worker akan
       // otomatis melanjutkan pengiriman pesan pending yang ada tanpa perlu re-dispatch gelombang baru.
-      // Hanya dispatch jika kampanye belum pernah memiliki batch di gateway sama sekali.
-      // Sengaja baca kolom MENTAH: kampanye tanpa batchId = belum pernah masuk gateway.
+      // Hanya dispatch jika broadcast belum pernah memiliki batch di gateway sama sekali.
+      // Sengaja baca kolom MENTAH: broadcast tanpa batchId = belum pernah masuk gateway.
       if (!next && selectedCampaign && !selectedCampaign.batchId) {
         const remainingTargets = recipientQueue.filter((item) => !item.status || item.status === 'draft');
         if (remainingTargets.length > 0 && !sending) {
@@ -1727,7 +2027,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     }
   };
 
-  // Handler Hentikan (Stop) Antrean - hanya batalkan batch kampanye terpilih
+  // Handler Hentikan (Stop) Antrean - hanya batalkan batch broadcast terpilih
   const handleStopBlast = async () => {
     if (!selectedCampaign) return;
     isStoppedRef.current = true;
@@ -1739,8 +2039,8 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
 
     try {
       if (campBatchId) {
-        const reason = `Kampanye "${selectedCampaign.name}" dihentikan oleh pengguna`;
-        // Bersihkan hanya antrean yang berasosiasi dengan batchId kampanye ini!
+        const reason = `Broadcast "${selectedCampaign.name}" dihentikan oleh pengguna`;
+        // Bersihkan hanya antrean yang berasosiasi dengan batchId broadcast ini!
         try {
           await clearBatch(campBatchId, reason);
         } catch {}
@@ -1760,7 +2060,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
         if (sessionIds.length > 0) {
           for (const sid of sessionIds) {
             try {
-              await clearQueue(sid, `Kampanye "${selectedCampaign.name}" dihentikan oleh pengguna`);
+              await clearQueue(sid, `Broadcast "${selectedCampaign.name}" dihentikan oleh pengguna`);
             } catch {}
           }
         }
@@ -1790,17 +2090,17 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
 
   const liveQueued = filteredUnifiedQueue.filter((m) => QUEUE_RUNNING_STATUSES.includes(m.status)).length;
 
-  // Status jeda antrean: prioritas tunggal pada batchId kampanye yang aktif (Item #3)
+  // Status jeda antrean: prioritas tunggal pada batchId broadcast yang aktif (Item #3)
   const campBatchId = resolveBatchId(selectedCampaign);
   const monitorSessionId = activeSessionId !== 'auto'
     ? activeSessionId
     : sessions?.find((s) => s.status === 'connected')?.id;
 
   const loadQueueStatus = useCallback(async () => {
-    // 1. Status batch (kalau kampanye ini punya batchId di gateway).
+    // 1. Status batch (kalau broadcast ini punya batchId di gateway).
     //    Dulu blok ini `return` lebih awal, sehingga status per-sesi di langkah
-    //    2 tidak pernah dibaca untuk kampanye yang punya batchId — praktis
-    //    semua kampanye nyata.
+    //    2 tidak pernah dibaca untuk broadcast yang punya batchId — praktis
+    //    semua broadcast nyata.
     let resolvedByBatch = false;
     if (campBatchId) {
       try {
@@ -1808,7 +2108,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
         if (batchRes && typeof batchRes.isPaused === 'boolean') {
           setQueuePaused(batchRes.isPaused);
           resolvedByBatch = true;
-          // Sinkronkan status kampanye bila berbeda
+          // Sinkronkan status broadcast bila berbeda
           if (batchRes.isPaused && selectedCampaign?.status === 'in_progress') {
             setSelectedCampaign((prev) => (prev ? { ...prev, status: 'paused' } : prev));
           } else if (!batchRes.isPaused && selectedCampaign?.status === 'paused' && batchRes.activeCount > 0) {
@@ -1831,13 +2131,23 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
       const res = await fetchQueueStatus(monitorSessionId);
       const sessionPaused = Boolean(res?.isPaused);
       if (sessionPaused) {
-        // Jeda level sesi menahan SELURUH batch di sesi itu, jadi menang.
-        setQueuePaused(true);
+        // Jeda level sesi ditampilkan lewat banner sendiri. `queuePaused` hanya
+        // diisi dari sini bila status batch tidak terbaca: tombol Jeda/Lanjutkan
+        // di header bekerja pada batch, jadi menyamakannya dengan jeda sesi
+        // membuat "Lanjutkan Antrean" tidak berpengaruh apa pun.
+        if (!resolvedByBatch) setQueuePaused(true);
         setSessionPauseInfo({
           reason: res?.pauseReason,
           // true = dijeda dengan "Jeda Semua" di Live Monitor wa-api: balasan
           // chatbot/inbox (antrean prioritas) ikut tertahan.
           pauseAll: Boolean(res?.pauseAll),
+          // 'manual' (operator) | 'guard' (anti-ban). Hanya jeda manual yang
+          // ditawarkan untuk dilanjutkan dari sini.
+          pauseSource: res?.pauseSource ?? null,
+          // true = jeda jam kirim: hanya pesan ber-batch (broadcast) yang
+          // ditahan; pesan satuan tetap jalan.
+          pauseBatchOnly: Boolean(res?.pauseBatchOnly),
+          sessionId: monitorSessionId,
           pendingCount: res?.pendingCount ?? 0,
           byStatus: res?.byStatus,
           totalMessages: res?.totalMessages,
@@ -1853,93 +2163,33 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     }
   }, [campBatchId, selectedCampaign?.status, monitorSessionId]);
 
-  /**
-   * Muat status whitelist penerima untuk batch kampanye aktif.
-   * Kegagalan tidak boleh mengganggu UI — whitelist hanya informasi tambahan.
-   */
-  const loadBatchApproval = useCallback(async () => {
-    if (!campBatchId || !monitorSessionId) {
-      setBatchApproval(null);
-      return;
-    }
-    try {
-      const res = await fetchBatchApproval(monitorSessionId, campBatchId);
-      setBatchApproval({
-        batchId: res.batchId,
-        count: res.count || 0,
-        recipients: res.recipients || [],
-      });
-    } catch {
-      setBatchApproval(null);
-    }
-  }, [campBatchId, monitorSessionId]);
-
-  /**
-   * Daftarkan / cabut SELURUH penerima kampanye sekaligus.
-   *
-   * Mengirim seluruh nomor dalam satu permintaan, bukan satu per satu: kampanye
-   * bisa berisi ratusan nomor, dan memanggil endpoint per nomor akan membanjiri
-   * gateway sekaligus membuat UI terasa macet.
-   */
-  const handleToggleAllRecipientsWhitelist = async (approve) => {
-    if (!campBatchId || !monitorSessionId) return;
-    setWhitelistBusy(true);
-    try {
-      if (approve) {
-        // Ambil target dari antrean kampanye (draft lokal + antrean gateway),
-        // bukan dari batchApproval yang masih kosong.
-        const phones = Array.from(
-          new Set(
-            (selectedCampaign?.queue || recipientQueue || [])
-              .map((q) => normalizePhone(q.phone))
-              .filter(Boolean)
-          )
-        );
-        if (phones.length === 0) {
-          setQueueError('Tidak ada nomor pada kampanye ini untuk didaftarkan.');
-          return;
-        }
-        const res = await approveBatchRecipients(monitorSessionId, campBatchId, phones);
-        await loadBatchApproval();
-        // Nomor tidak valid dilaporkan apa adanya: diam-diam melewatinya membuat
-        // operator mengira seluruh penerima sudah terdaftar padahal tidak.
-        const skipped = Array.isArray(res.invalid) && res.invalid.length > 0
-          ? ` ${res.invalid.length} nomor tidak valid dilewati: ${res.invalid.slice(0, 3).join(', ')}${res.invalid.length > 3 ? '…' : ''}`
-          : '';
-        setQueueError(skipped.trim());
-      } else {
-        await revokeBatchApproval(monitorSessionId, campBatchId);
-        await loadBatchApproval();
-        setQueueError('');
-      }
-    } catch (err) {
-      setQueueError(`Gagal ubah whitelist kampanye: ${err.message}`);
-    } finally {
-      setWhitelistBusy(false);
-    }
-  };
-
-  const handleToggleRecipientWhitelist = async (phone, approve) => {
-    if (!campBatchId || !monitorSessionId) return;
-    setWhitelistBusy(true);
-    try {
-      if (approve) {
-        await approveBatchRecipients(monitorSessionId, campBatchId, [phone]);
-      } else {
-        await revokeBatchApproval(monitorSessionId, campBatchId, phone);
-      }
-      await loadBatchApproval();
-    } catch (err) {
-      setQueueError(`Gagal ubah whitelist: ${err.message}`);
-    } finally {
-      setWhitelistBusy(false);
-    }
-  };
+  loadQueueStatusRef.current = loadQueueStatus;
 
   useEffect(() => {
     void loadQueueStatus();
-    void loadBatchApproval();
   }, [loadQueueStatus]);
+
+  /**
+   * Lanjutkan jeda level sesi. Hanya ditawarkan untuk jeda manual
+   * (`pauseSource === 'manual'`): jeda dari guard anti-ban sengaja tidak bisa
+   * dibuka dari dashboard supaya nomor tidak dipaksa mengirim saat berisiko.
+   */
+  const [resumingSession, setResumingSession] = useState(false);
+  const handleResumeSession = async () => {
+    const sid = sessionPauseInfo?.sessionId;
+    if (!sid || sessionPauseInfo?.pauseSource !== 'manual') return;
+    setResumingSession(true);
+    try {
+      await resumeQueue(sid);
+      setSessionPauseInfo(null);
+      await loadQueueStatus();
+      await loadLiveQueue();
+    } catch (err) {
+      setQueueError(`Gagal melanjutkan sesi: ${err?.message || 'Error'}`);
+    } finally {
+      setResumingSession(false);
+    }
+  };
 
   return (
     <div className="space-y-4">
@@ -1950,11 +2200,6 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
             <h1 className="text-base font-bold text-ink dark:text-white">
               {subView === 'campaigns' ? 'Blast Engine & Broadcast' : `Antrean Broadcast: ${selectedCampaign?.name || 'Semua Broadcast'}`}
             </h1>
-            {subView === 'queue' && selectedCampaign?.priority === 'high' && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-500/15 text-honey text-honey border border-honey-line">
-                <Zap className="w-3 h-3" /> Prioritas High
-              </span>
-            )}
             <Badge variant="outline" className="text-[10px]">
               {subView === 'campaigns'
                 ? `${campaigns.length} Broadcast`
@@ -2033,7 +2278,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                   setSelectedGroup(groups[0]?.name || '');
                   setSelectedTemplate(templates[0]?.id || '');
                   setSelectedSessionId('auto_rotate');
-                  setCampaignPriority('normal');
+                  setCampaignOptIn(false);
                   setFormError('');
                   setWizardStep(1);
                   setIsWizardOpen(true);
@@ -2095,9 +2340,9 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                     <td className="py-3 px-4 font-semibold text-ink text-ink">
                       <div className="flex items-center gap-1.5">
                         <span>{camp.name}</span>
-                        {camp.priority === 'high' && (
-                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] font-semibold bg-amber-500/15 text-honey text-honey border border-honey-line">
-                            <Zap className="w-2.5 h-2.5" /> High
+                        {camp.optIn && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-semibold bg-brand-wash text-brand-deep border border-brand-line" title="Semua penerima sudah setuju menerima pesan (batas penerima baru per hari lebih longgar)">
+                            Penerima setuju
                           </span>
                         )}
                       </div>
@@ -2254,10 +2499,10 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
       {/* TAMPILAN 2: SUB-HALAMAN ANTREAN PESAN (SUBVIEW = 'queue') */}
       {subView === 'queue' && (
         <div className="space-y-3">
-          {/* Card Kontrol Terpadu Kampanye & Anti-Ban (UI/UX Clean) */}
+          {/* Card Kontrol Terpadu Broadcast & Anti-Ban (UI/UX Clean) */}
           {selectedCampaign && (
             <div className="bg-surface rounded-xl border border-line p-3.5 sm:p-4 space-y-3 shadow-xs">
-              {/* Baris 1: Header Kampanye, Status & Aksi Utama */}
+              {/* Baris 1: Header Broadcast, Status & Aksi Utama */}
               <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 flex-wrap">
                   <span
@@ -2300,6 +2545,10 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                   >
                     {sending
                       ? `Menyerahkan (${blastProgress.current}/${blastProgress.total})...`
+                      : selectedCampaign.status === 'in_progress' && sessionPauseInfo?.pauseBatchOnly
+                      ? 'Menunggu jam kirim'
+                      : selectedCampaign.status === 'in_progress' && sessionPauseInfo
+                      ? 'Sesi dijeda'
                       : selectedCampaign.status === 'in_progress'
                       ? 'Berjalan di Gateway'
                       : selectedCampaign.status === 'paused' || queuePaused
@@ -2401,33 +2650,6 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                     </Button>
                   )}
 
-                  {/* Whitelist penerima kampanye (contactGraph).
-                      Penerima blast adalah kontak baru, jadi tanpa didaftarkan
-                      seluruh kampanye akan tertahan handshake. Kontrol ini
-                      berlaku untuk SELURUH penerima kampanye; pengecualian
-                      per nomor tersedia di kolom Whitelist pada tabel antrean. */}
-                  {campBatchId && (
-                    <label
-                      className="flex items-center gap-2 px-2.5 h-8 rounded-md border border-line bg-surface-alt cursor-pointer select-none"
-                      title="Daftarkan penerima kampanye ini agar melewati handshake contactGraph"
-                    >
-                      <input
-                        type="checkbox"
-                        className="w-3.5 h-3.5 accent-[var(--color-brand-deep)] cursor-pointer"
-                        disabled={whitelistBusy}
-                        checked={Boolean(batchApproval && batchApproval.count > 0)}
-                        onChange={(e) => handleToggleAllRecipientsWhitelist(e.target.checked)}
-                      />
-                      <span className="text-[11px] text-ink-muted font-medium whitespace-nowrap">
-                        Penerima lolos handshake
-                      </span>
-                      {batchApproval && (
-                        <span className="text-[10px] font-mono text-ink-faint">
-                          {batchApproval.count} nomor
-                        </span>
-                      )}
-                    </label>
-                  )}
                 </div>
               </div>
 
@@ -2446,48 +2668,56 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                   <span className="font-semibold text-ink">
                     {targetAntibanSession ? targetAntibanSession.name : 'Auto-Rotate Pool'}
                   </span>
-                  <span className="inline-flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                    <span>Terkoneksi</span>
-                  </span>
+                  {(() => {
+                    const nTerhubung = (sessions || []).filter((x) => x.status === 'connected').length;
+                    const ok = targetAntibanSession ? targetAntibanSession.status === 'connected' : nTerhubung > 0;
+                    const teks = targetAntibanSession
+                      ? (ok ? 'Terhubung' : 'Tidak terhubung')
+                      : `${nTerhubung} sesi terhubung`;
+                    return (
+                      <span className={`inline-flex items-center gap-1 text-[11px] font-medium ${ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-clay'}`}>
+                        <span className={`w-1.5 h-1.5 rounded-full ${ok ? 'bg-emerald-500' : 'bg-clay'}`} />
+                        <span>{teks}</span>
+                      </span>
+                    );
+                  })()}
                 </div>
 
                 {/* Kanan: Pengaturan Preset Anti-Ban */}
                 <div className="flex items-center gap-2 flex-wrap">
-                  <div className="flex items-center gap-1.5">
-                    <div className="p-1 rounded bg-surface-alt">
-                      {activeAntibanPreset === 'broadcast' ? (
-                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                      ) : activeAntibanPreset === 'strict' ? (
-                        <ShieldAlert className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
-                      ) : (
-                        <Shield className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                      )}
-                    </div>
-                    <span className="text-ink-muted">Anti-Ban:</span>
-                    <span
-                      className={`text-[11px] font-semibold uppercase px-2 py-0.5 rounded-md border ${
-                        activeAntibanPreset === 'broadcast'
-                          ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-600 dark:text-emerald-400'
-                          : activeAntibanPreset === 'strict'
-                          ? 'bg-sky-500/10 border-sky-500/25 text-sky-600 dark:text-sky-400'
-                          : 'bg-amber-500/10 border-amber-500/25 text-amber-600 dark:text-amber-400'
-                      }`}
-                    >
-                      {activeAntibanPreset}
-                    </span>
-                    {activeAntibanPreset === 'broadcast' ? (
-                      <span className="text-[10px] text-emerald-600 dark:text-emerald-400 hidden lg:inline font-medium">
-                        (Tanpa distraksi, optimal blast)
-                      </span>
-                    ) : (
-                      <span className="text-[10px] text-amber-600 dark:text-amber-400 hidden lg:inline font-medium">
-                        (Jeda distraksi aktif 5-20m)
-                      </span>
+                  {activeAntibanPreset === 'broadcast' ? (
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  ) : activeAntibanPreset === 'strict' ? (
+                    <ShieldAlert className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                  ) : (
+                    <Shield className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                  )}
+                  <label htmlFor="preset-antiban" className="text-ink-muted">Preset anti-ban</label>
+                  <select
+                    id="preset-antiban"
+                    disabled={updatingAntiban || loadingAntiban}
+                    value={activeAntibanPreset}
+                    onChange={(e) => handleChangeAntibanPreset(e.target.value)}
+                    className="h-7 px-2 text-xs rounded-md bg-surface-alt border border-line text-ink font-medium focus:outline-none focus:ring-1 focus:ring-brand cursor-pointer"
+                  >
+                    <option value="broadcast">Broadcast (blast & notifikasi)</option>
+                    <option value="balanced">Balanced (chat interaktif)</option>
+                    <option value="strict">Strict (paling hati-hati)</option>
+                    {activeAntibanPreset === 'custom' && (
+                      <option value="custom" disabled>Custom (diatur admin di panel wa-api)</option>
                     )}
-                  </div>
-
-                  {activeAntibanPreset !== 'broadcast' && (
+                  </select>
+                  {(() => {
+                    const pr = antibanInfo?.presets?.find((x) => x.id === activeAntibanPreset);
+                    if (!pr?.minDelayMs) return null;
+                    return (
+                      <span className="text-[10px] text-ink-muted hidden lg:inline">
+                        jeda {Math.round(pr.minDelayMs / 1000)}-{Math.round(pr.maxDelayMs / 1000)} dtk
+                        {pr.maxPerDay ? ` · ${pr.maxPerDay} pesan/hari` : ''}
+                      </span>
+                    );
+                  })()}
+                  {activeAntibanPreset !== 'broadcast' && activeAntibanPreset !== 'custom' && (
                     <Button
                       type="button"
                       variant="outline"
@@ -2495,27 +2725,147 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                       disabled={updatingAntiban}
                       onClick={() => handleChangeAntibanPreset('broadcast')}
                       className="h-7 text-[11px] border-emerald-500/30 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10 font-medium px-2.5"
-                      title="Ganti ke preset Broadcast untuk pengiriman massal tanpa tertahan jeda distraksi"
+                      title="Preset Broadcast: tanpa jeda distraksi dan kuota harian terbesar"
                     >
                       <Zap className="w-3 h-3 mr-1 text-emerald-500" />
                       <span>Setel ke Broadcast</span>
                     </Button>
                   )}
-
-                  <select
-                    disabled={updatingAntiban || loadingAntiban}
-                    value={activeAntibanPreset}
-                    onChange={(e) => handleChangeAntibanPreset(e.target.value)}
-                    className="h-7 px-2 text-xs rounded-md bg-surface-alt border border-line text-ink font-medium focus:outline-none focus:ring-1 focus:ring-brand cursor-pointer"
-                  >
-                    <option value="broadcast">Broadcast (Blast & Notifikasi)</option>
-                    <option value="balanced">Balanced (Chat Interaktif)</option>
-                    <option value="strict">Strict (Keamanan Ekstra)</option>
-                  </select>
                 </div>
               </div>
             </div>
           )}
+
+          {/* Aturan anti-ban yang bisa menahan antrean (bukan menggagalkan). */}
+          {subView === 'queue' && antibanInfo && (() => {
+            const jk = antibanInfo.jamKirim || {};
+            const kb = antibanInfo.kontakBaru || {};
+            const bk = antibanInfo.batasKirim || {};
+            const wu = antibanInfo.warmup || {};
+            const bolehUbahJam = antibanInfo.izin?.ubahJamKirim !== false;
+            const namaSesi = targetAntibanSession
+              ? targetAntibanSession.name
+              : resolveSessionName(antibanSessionId) || 'Auto-Rotate';
+
+            const jamTutup = Boolean(jk.jendela) && !jk.buka && !jk.bypass;
+            const bukaLagi = jamTutup && Number(jk.msSampaiBuka) > 0
+              ? new Date(Date.now() + Number(jk.msSampaiBuka)).toLocaleString('id-ID', { weekday: 'short', hour: '2-digit', minute: '2-digit' })
+              : null;
+            const kbHabis = kb.enabled && kb.kuotaHari > 0 && kb.terpakaiHari >= kb.kuotaHari;
+            const kbStop = kb.dihentikanSampai && Number(kb.dihentikanSampai) > Date.now()
+              ? new Date(kb.dihentikanSampai).toLocaleString('id-ID', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })
+              : null;
+            const hariHabis = bk.maxPerDay > 0 && bk.terpakai?.hari >= bk.maxPerDay;
+            const jamHabis = bk.maxPerHour > 0 && bk.terpakai?.jam >= bk.maxPerHour;
+            const warmupAktif = wu.phase === 'warming' && wu.todayLimit > 0;
+            const warmupHabis = warmupAktif && wu.todaySent >= wu.todayLimit;
+            const tertahan = jamTutup || kbHabis || kbStop || hariHabis || jamHabis || warmupHabis;
+            const batasTanpaSetuju = kb.batasTanpaOptIn?.maxPerHari;
+
+            return (
+              <section className="bg-surface-alt/40 rounded-xl border border-line p-3 space-y-2.5" aria-label="Aturan anti-ban">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-ink flex items-center gap-1.5">
+                    <Shield className="w-3.5 h-3.5 text-brand-deep" /> Aturan anti-ban
+                    <span className="font-normal text-ink-muted">· {namaSesi}</span>
+                  </span>
+                  <span className={`text-[11px] ${tertahan ? 'text-honey font-medium' : 'text-ink-muted'}`}>
+                    {tertahan
+                      ? 'Sebagian pesan tertahan; tetap berstatus antre dan dikirim otomatis saat batas terbuka.'
+                      : 'Tidak ada batas yang sedang menahan pengiriman.'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+                  {/* Jam kirim */}
+                  <KartuAturan
+                    judul={`Jam kirim broadcast${jk.sumberJendela === 'sesi' ? ' (khusus sesi)' : ''}`}
+                    nilai={jk.jendela ? `${jamLabel(jk.jendela.mulai)}–${jamLabel(jk.jendela.selesai)}` : 'Tanpa batas'}
+                    peringatan={jamTutup}
+                    catatan={
+                      jk.bypass
+                        ? 'Sedang diabaikan: broadcast dikirim di luar jam.'
+                        : jamTutup
+                        ? `Di luar jam kirim${bukaLagi ? `, dibuka lagi ±${bukaLagi}` : ''}.`
+                        : jk.jendela
+                        ? `Sedang buka${jk.zona ? ` (${jk.zona})` : ''}.`
+                        : null
+                    }
+                  >
+                    {bolehUbahJam && (
+                      <div className="flex items-center justify-between gap-2 mt-2 pt-2 border-t border-line/70">
+                        <label className="flex items-center gap-1.5 text-[10px] text-ink-soft cursor-pointer">
+                          <Switch
+                            checked={Boolean(jk.bypass)}
+                            disabled={savingJamKirim}
+                            onCheckedChange={handleToggleJamKirimBypass}
+                            aria-label="Abaikan jam kirim"
+                          />
+                          Abaikan jam kirim
+                        </label>
+                        <button
+                          type="button"
+                          onClick={handleOpenJamKirimForm}
+                          disabled={savingJamKirim}
+                          className="text-[10px] font-medium text-brand-deep hover:underline cursor-pointer disabled:opacity-50"
+                        >
+                          Atur jam
+                        </button>
+                      </div>
+                    )}
+                  </KartuAturan>
+
+                  {/* Batas kirim */}
+                  <KartuAturan
+                    judul="Pesan terkirim hari ini"
+                    nilai={`${bk.terpakai?.hari ?? 0}${bk.maxPerDay ? ` / ${bk.maxPerDay}` : ''}`}
+                    peringatan={hariHabis || jamHabis}
+                    catatan={
+                      hariHabis
+                        ? 'Batas harian habis, lanjut besok.'
+                        : bk.maxPerHour
+                        ? `Jam ini ${bk.terpakai?.jam ?? 0} / ${bk.maxPerHour}${jamHabis ? ' (habis)' : ''}`
+                        : null
+                    }
+                  />
+
+                  {/* Kuota kontak baru */}
+                  {kb.enabled ? (
+                    <KartuAturan
+                      judul="Penerima baru hari ini"
+                      nilai={`${kb.terpakaiHari ?? 0} / ${kb.kuotaHari ?? 0}`}
+                      peringatan={kbHabis || Boolean(kbStop)}
+                      catatan={
+                        kbStop
+                          ? `Dihentikan sampai ${kbStop} karena banyak penerima memblokir.`
+                          : batasTanpaSetuju && !selectedCampaign?.optIn
+                          ? `Broadcast ini maks. ${batasTanpaSetuju}/hari karena penerimanya belum ditandai setuju.`
+                          : 'Nomor yang belum pernah chat dengan sesi ini. Balasan mengembalikan kuota.'
+                      }
+                    />
+                  ) : (
+                    <KartuAturan judul="Penerima baru hari ini" nilai="Tanpa batas" catatan="Kuota kontak baru tidak aktif." />
+                  )}
+
+                  {/* Warm-up */}
+                  {warmupAktif ? (
+                    <KartuAturan
+                      judul={`Pemanasan nomor (hari ${wu.day}/${wu.totalDays})`}
+                      nilai={`${wu.todaySent} / ${wu.todayLimit}`}
+                      peringatan={warmupHabis}
+                      catatan={warmupHabis ? 'Kuota pemanasan hari ini habis.' : 'Nomor baru dibatasi bertahap.'}
+                    />
+                  ) : (
+                    <KartuAturan
+                      judul="Pemanasan nomor"
+                      nilai="Selesai"
+                      catatan="Nomor sudah lewat masa pemanasan."
+                    />
+                  )}
+                </div>
+              </section>
+            );
+          })()}
 
           {/* Alert Notifikasi Perubahan Preset (Berwarna & Elegan, Tanpa Plain Outline Hitam) */}
           {antibanFeedback && (
@@ -2589,14 +2939,54 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
           )}
 
           {sessionPauseInfo && (
-            <div className="p-2.5 rounded-lg bg-honey-wash border border-honey-line text-[11px] text-honey">
-              <span className="font-medium">
-                Sesi pengirim dijeda{sessionPauseInfo.pauseAll ? ' (semua antrean, termasuk balasan chatbot/inbox)' : ''}
-              </span>
-              {sessionPauseInfo.reason ? `: ${sessionPauseInfo.reason}.` : '.'}{' '}
-              Jeda ini dipasang di level sesi (Live Monitor wa-api atau guard anti-ban), jadi tombol
-              Lanjutkan di sini hanya membuka jeda kampanye. Gunakan Start pada baris untuk
-              mengirim satu pesan lebih dulu.
+            <div className="p-2.5 rounded-lg bg-honey-wash border border-honey-line text-[11px] text-honey flex flex-col sm:flex-row sm:items-start gap-2">
+              {sessionPauseInfo.pauseBatchOnly ? (
+                <div className="flex-1">
+                  <span className="font-medium">Broadcast ditahan karena di luar jam kirim</span>
+                  {sessionPauseInfo.reason ? ` (${sessionPauseInfo.reason.replace(/^\W+/, '')})` : ''}. Pesan dikirim otomatis saat jam
+                  kirim dibuka. Pesan satuan (Start, Retry) tetap berjalan. Untuk keadaan mendesak, nyalakan
+                  Abaikan jam kirim.
+                </div>
+              ) : (
+                <div className="flex-1">
+                  <span className="font-medium">
+                    Sesi pengirim dijeda
+                    {sessionPauseInfo.pauseSource === 'guard' ? ' oleh guard anti-ban' : sessionPauseInfo.pauseSource === 'manual' ? ' oleh operator' : ''}
+                    {sessionPauseInfo.pauseAll ? ' (semua antrean, termasuk balasan chatbot/inbox)' : ''}
+                  </span>
+                  {sessionPauseInfo.reason ? `: ${sessionPauseInfo.reason}.` : '.'}{' '}
+                  {sessionPauseInfo.pauseSource === 'manual'
+                    ? 'Tombol Lanjutkan di atas hanya membuka jeda broadcast ini; pakai Lanjutkan Sesi untuk membuka jeda sesi.'
+                    : 'Jeda ini melindungi nomor dari blokir dan akan dibuka otomatis oleh wa-api, atau dari Live Monitor panel wa-api setelah risikonya ditinjau.'}{' '}
+                  Gunakan Start pada baris untuk mengirim satu pesan lebih dulu.
+                </div>
+              )}
+              {sessionPauseInfo.pauseBatchOnly && antibanInfo?.izin?.ubahJamKirim !== false && !antibanInfo?.jamKirim?.bypass && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={savingJamKirim}
+                  onClick={() => handleToggleJamKirimBypass(true)}
+                  className="h-7 text-[11px] shrink-0"
+                >
+                  <Clock className="w-3 h-3 mr-1" />
+                  Abaikan jam kirim
+                </Button>
+              )}
+              {!sessionPauseInfo.pauseBatchOnly && sessionPauseInfo.pauseSource === 'manual' && sessionPauseInfo.sessionId && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={resumingSession}
+                  onClick={handleResumeSession}
+                  className="h-7 text-[11px] shrink-0"
+                >
+                  <Play className="w-3 h-3 mr-1" />
+                  {resumingSession ? 'Melanjutkan...' : 'Lanjutkan Sesi'}
+                </Button>
+              )}
             </div>
           )}
 
@@ -2625,6 +3015,14 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                 <RefreshCw className={`w-3 h-3 mr-1 ${loadingQueue ? 'animate-spin' : ''}`} />
                 <span>Refresh Status</span>
               </Button>
+              {subView === 'queue' && antreanSelesai && (
+                <span className="text-[10px] text-ink-faint">
+                  Pembaruan otomatis berhenti karena broadcast selesai. Tekan Refresh Status untuk status dibaca terbaru.
+                </span>
+              )}
+              {subView === 'queue' && !antreanSelesai && antreanDijeda && !adaBerjalan && (
+                <span className="text-[10px] text-ink-faint">Diperbarui tiap 15 detik selama dijeda.</span>
+              )}
             </div>
 
             <div className="relative min-w-[240px]">
@@ -2694,7 +3092,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
             </div>
           )}
 
-          {/* Tabel Tunggal Terpadu: Target Kampanye & Status Live wa-api */}
+          {/* Tabel Tunggal Terpadu: Target Broadcast & Status Live wa-api */}
           <div className="bg-surface  rounded-lg border border-line border-line overflow-hidden ">
             <div className="p-3.5 border-b border-line border-line flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
@@ -2719,7 +3117,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
             </div>
 
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs text-ink-soft text-ink-soft min-w-[760px]">
+              <table className="w-full text-left text-xs text-ink-soft min-w-[720px]">
                 <thead className="bg-shell bg-surface text-ink-soft text-ink-muted uppercase text-[10px] tracking-wider font-semibold border-b border-line border-line">
                   <tr>
                     {canBulkDeleteQueue && (
@@ -2741,20 +3139,18 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                         </button>
                       </th>
                     )}
-                    <th className="py-2.5 px-4 w-12 text-center">#</th>
-                    <th className="py-2.5 px-4">Kontak & Nomor</th>
-                    <th className="py-2.5 px-4">Sesi Pengirim</th>
-                    <th className="py-2.5 px-4">Broadcast / Pesan</th>
-                    <th className="py-2.5 px-4">Variabel Khusus</th>
-                    <th className="py-2.5 px-4">Status & Jeda</th>
-                    <th className="py-2.5 px-4 text-center" title="Penerima kampanye yang didaftarkan agar melewati handshake contactGraph">Whitelist</th>
-                    <th className="py-2.5 px-4 text-right">Aksi</th>
+                    <th className="py-2.5 px-3 w-10 text-center">#</th>
+                    <th className="py-2.5 px-3">Penerima</th>
+                    <th className="py-2.5 px-3">Pesan</th>
+                    <th className="py-2.5 px-3">Sesi</th>
+                    <th className="py-2.5 px-3">Status</th>
+                    <th className="py-2.5 px-3 text-right">Aksi</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line">
                   {pagedQueue.length === 0 ? (
                     <tr>
-                      <td colSpan={canBulkDeleteQueue ? 9 : 8} className="py-8 text-center text-ink-faint text-ink-faint">
+                      <td colSpan={canBulkDeleteQueue ? 7 : 6} className="py-8 text-center text-ink-faint text-ink-faint">
                         {loadingQueue
                           ? 'Memuat antrean...'
                           : 'Belum ada nomor target pada filter ini. Klik "Tambah Nomor Antrean" atau "Muat Kontak Segmen".'}
@@ -2790,229 +3186,96 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                               )}
                             </td>
                           )}
-                          <td className="py-2.5 px-4 text-center text-[11px] text-ink-faint">
+                          <td className="py-2 px-3 text-center text-[11px] text-ink-faint">
                             {(safeQueuePage - 1) * QUEUE_PAGE_SIZE + idx + 1}
                           </td>
-                        <td className="py-2.5 px-4">
-                          <div className="font-semibold text-ink text-ink">{item.name}</div>
-                          <div className="text-[11px] text-leaf-deep text-brand-soft font-medium">+{item.phone}</div>
-                        </td>
-                        <td className="py-2.5 px-4">
-                          <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-surface-sunken border border-line text-[11px] font-medium text-ink-soft">
-                            <Smartphone className="w-3 h-3 text-brand shrink-0" />
-                            <span className="truncate max-w-[120px]" title={item.sessionDisplay}>{item.sessionDisplay}</span>
-                          </div>
-                        </td>
-                        <td className="py-2.5 px-4">
-                          <div className="text-[11px] font-medium text-ink-soft text-ink-soft">
-                            {item.campaignName || selectedCampaign?.name || '-'}
-                          </div>
-                          {item.liveData?.text ? (
-                            <div className="text-[10px] text-ink-faint truncate max-w-[200px]" title={item.liveData.text}>
-                              {item.liveData.text}
-                            </div>
-                          ) : null}
-                        </td>
-                        <td className="py-2.5 px-4">
-                          {item.custom && Object.keys(item.custom).length > 0 ? (
-                            <div className="flex flex-wrap gap-1">
-                              {Object.entries(item.custom).map(([k, v]) => (
-                                <span
-                                  key={k}
-                                  className="text-[10px] px-1.5 py-0.5 rounded bg-surface-sunken bg-surface-alt border border-line border-line text-ink-soft text-ink-soft font-mono"
-                                >
-                                  {k}: <span className="font-semibold text-brand-deep">{String(v)}</span>
-                                </span>
-                              ))}
-                            </div>
-                          ) : (
-                            <span className="text-[11px] text-ink-faint">-</span>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-4">
-                          {item.status === 'draft' ? (
-                            <span className="inline-flex items-center gap-1 text-[11px] text-ink-soft text-ink-muted font-medium">
-                              <Clock className="w-3.5 h-3.5 text-ink-faint" />
-                              <span>{statusLabel(item.status)}</span>
+                          <td className="py-2 px-3 whitespace-nowrap">
+                            <div className="font-semibold text-ink truncate max-w-[180px]" title={item.name}>{item.name}</div>
+                            <div className="text-[11px] text-ink-muted font-mono">+{item.phone}</div>
+                          </td>
+                          <td className="py-2 px-3">
+                            {item.liveData?.text ? (
+                              <div className="text-[11px] text-ink-soft truncate max-w-[260px]" title={item.liveData.text}>
+                                {item.liveData.text}
+                              </div>
+                            ) : (
+                              <div className="text-[11px] text-ink-faint">-</div>
+                            )}
+                            {item.custom && Object.keys(item.custom).length > 0 && (
+                              <div className="flex flex-wrap gap-1 mt-0.5">
+                                {Object.entries(item.custom).map(([k, v]) => (
+                                  <span
+                                    key={k}
+                                    className="text-[10px] px-1.5 rounded bg-surface-alt border border-line text-ink-muted font-mono"
+                                  >
+                                    {k}: <span className="text-brand-deep">{String(v)}</span>
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2 px-3">
+                            <span
+                              className="inline-flex items-center gap-1 text-[11px] text-ink-soft whitespace-nowrap"
+                              title={item.sessionDisplay}
+                            >
+                              <Smartphone className="w-3 h-3 text-ink-faint shrink-0" aria-hidden="true" />
+                              <span className="truncate max-w-[110px]">{item.sessionDisplay}</span>
                             </span>
-                          ) : ['sent', 'delivered', 'read'].includes(item.status) ? (
-                            <div>
-                              <span className="inline-flex items-center gap-1 text-[11px] text-brand-deep font-medium">
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                                <span>{statusLabel(item.status)}</span>
-                              </span>
-                              {item.liveData?.timestamp && (
-                                <div className="text-[10px] text-ink-faint">
-                                  {new Date(item.liveData.timestamp).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })}
-                                </div>
+                          </td>
+                          <td className="py-2 px-3">
+                            <SelStatus item={item} sekarangServer={sekarangServer} />
+                          </td>
+                          <td className="py-2 px-3 text-right">
+                            <div className="inline-flex items-center justify-end gap-1">
+                              {item.canStart && (
+                                <TombolAksi
+                                  label="Kirim sekarang (lewati antrean dan jam kirim; batas anti-ban lain tetap berlaku)"
+                                  onClick={() => handleStartRecipient(item)}
+                                  disabled={Boolean(rowActionByPhone[item.phone])}
+                                  sibuk={rowActionByPhone[item.phone] === 'start'}
+                                  ikon={Play}
+                                  nada="brand"
+                                />
+                              )}
+                              {item.canCancel && (
+                                <TombolAksi
+                                  label={
+                                    item.status === 'pacing'
+                                      ? 'Batalkan pesan ini (sedang jeda, dibuang sebelum dikirim)'
+                                      : 'Batalkan pesan ini (bisa di-Retry nanti)'
+                                  }
+                                  onClick={() => handleCancelRecipient(item)}
+                                  disabled={Boolean(rowActionByPhone[item.phone])}
+                                  sibuk={rowActionByPhone[item.phone] === 'cancel'}
+                                  ikon={Square}
+                                  nada="clay"
+                                />
+                              )}
+                              {item.canRetry && (
+                                <TombolAksi
+                                  label="Kirim ulang pesan ini"
+                                  onClick={() => handleRetryRecipient(item)}
+                                  disabled={retryingPhones.has(item.phone)}
+                                  sibuk={retryingPhones.has(item.phone)}
+                                  putar
+                                  ikon={RotateCcw}
+                                  nada="honey"
+                                />
+                              )}
+                              {item.canDelete && (
+                                <TombolAksi
+                                  label="Hapus nomor dari antrean"
+                                  onClick={() => setDeletingRecipient({ id: item.id, phone: item.phone, name: item.name })}
+                                  ikon={Trash2}
+                                  nada="netral"
+                                />
+                              )}
+                              {!item.canDelete && !item.canRetry && !item.canStart && !item.canCancel && (
+                                <span className="text-[10px] text-ink-faint" title="Tidak ada aksi untuk status ini">—</span>
                               )}
                             </div>
-                          ) : item.status === 'pacing' ? (
-                            <div>
-                              <span className="inline-flex items-center gap-1 text-[11px] text-indigo-600 dark:text-indigo-400 font-medium animate-pulse">
-                                <Clock className="w-3.5 h-3.5" />
-                                <span>{statusLabel(item.status)}</span>
-                              </span>
-                              {Number(item.liveData?.jitterDelayMs) > 0 && (
-                                <div className="text-[10px] text-indigo-600 dark:text-indigo-400 font-mono">
-                                  {(Number(item.liveData.jitterDelayMs) / 1000).toFixed(1)}s jeda
-                                </div>
-                              )}
-                            </div>
-                          ) : item.status === 'cancelled' ? (
-                            <div>
-                              <span
-                                className="inline-flex items-center gap-1 text-[11px] text-ink-muted text-ink-muted font-medium"
-                                title={item.liveData?.errorDetail || item.error || 'Dibatalkan oleh pengguna'}
-                              >
-                                <XCircle className="w-3.5 h-3.5" />
-                                <span>{statusLabel(item.status)}</span>
-                              </span>
-                              {item.liveData?.errorDetail && (
-                                <div className="text-[10px] text-ink-faint truncate max-w-[160px]" title={item.liveData.errorDetail}>
-                                  {item.liveData.errorDetail}
-                                </div>
-                              )}
-                            </div>
-                          ) : ['failed', 'invalid_number', 'not_registered'].includes(item.status) ? (
-                            <div>
-                              <span
-                                className="inline-flex items-center gap-1 text-[11px] text-clay text-clay font-medium"
-                                title={item.liveData?.errorDetail || item.error || 'Pengiriman gagal'}
-                              >
-                                <AlertCircle className="w-3.5 h-3.5" />
-                                <span>{statusLabel(item.status)}</span>
-                              </span>
-                              {item.liveData?.errorDetail && (
-                                <div className="text-[10px] text-rose-500/80 truncate max-w-[160px]" title={item.liveData.errorDetail}>
-                                  {item.liveData.errorDetail}
-                                </div>
-                              )}
-                            </div>
-                          ) : item.status === 'sending' ? (
-                            <div>
-                              <span className="inline-flex items-center gap-1 text-[11px] text-cyan-600 dark:text-cyan-400 font-medium animate-pulse">
-                                <Clock className="w-3.5 h-3.5" />
-                                <span>{statusLabel(item.status)}</span>
-                              </span>
-                            </div>
-                          ) : item.status === 'pending' ? (
-                            <div>
-                              <span className="inline-flex items-center gap-1 text-[11px] text-honey text-honey font-medium animate-pulse">
-                                <Clock className="w-3.5 h-3.5" />
-                                <span>{statusLabel(item.status)}</span>
-                              </span>
-                            </div>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 text-[11px] text-ink-muted text-ink-muted font-medium">
-                              <Clock className="w-3.5 h-3.5" />
-                              <span>{statusLabel(item.status)}</span>
-                            </span>
-                          )}
-                        </td>
-                        {/* Whitelist penerima kampanye (contactGraph).
-                            Sumber kebenaran ada di gateway; sel ini hanya cermin
-                            dari batchApproval yang dimuat lewat loadBatchApproval(). */}
-                        <td className="py-2.5 px-4 text-center">
-                          {(() => {
-                            const jid = `${normalizePhone(item.phone)}@s.whatsapp.net`;
-                            const approved = Boolean(
-                              batchApproval?.recipients?.includes(jid)
-                            );
-                            const canManage = Boolean(campBatchId && monitorSessionId);
-                            if (!canManage) {
-                              return <span className="text-[11px] text-ink-faint">—</span>;
-                            }
-                            return (
-                              <button
-                                type="button"
-                                disabled={whitelistBusy}
-                                onClick={() => handleToggleRecipientWhitelist(item.phone, !approved)}
-                                title={
-                                  approved
-                                    ? 'Terdaftar: nomor ini boleh melewati handshake pada kampanye ini. Klik untuk mencabut.'
-                                    : 'Belum terdaftar: nomor ini akan tertahan handshake. Klik untuk mendaftarkan.'
-                                }
-                                className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-medium transition cursor-pointer disabled:opacity-50 ${
-                                  approved
-                                    ? 'bg-brand-wash/60 dark:bg-brand/15 text-brand-deep dark:text-brand border-brand-line'
-                                    : 'bg-surface-alt text-ink-faint border-line hover:text-ink'
-                                }`}
-                              >
-                                {approved ? (
-                                  <>
-                                    <ShieldCheck className="w-3 h-3" />
-                                    <span>Terdaftar</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <ShieldAlert className="w-3 h-3" />
-                                    <span>Handshake</span>
-                                  </>
-                                )}
-                              </button>
-                            );
-                          })()}
-                        </td>
-                        <td className="py-2.5 px-4 text-right">
-                          <div className="inline-flex items-center justify-end gap-1.5">
-                            {item.canStart && (
-                              <button
-                                type="button"
-                                disabled={Boolean(rowActionByPhone[item.phone])}
-                                onClick={() => handleStartRecipient(item)}
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-brand-wash/60 dark:bg-brand/15 hover:bg-brand-wash text-brand-deep dark:text-brand border border-brand-line text-[11px] font-medium transition cursor-pointer disabled:opacity-50"
-                                title="Kirim pesan ini sekarang, walau antrean dijeda. Guard anti-ban tetap berlaku."
-                              >
-                                <Play className={`w-3 h-3 ${rowActionByPhone[item.phone] === 'start' ? 'animate-pulse' : ''}`} />
-                                <span>Start</span>
-                              </button>
-                            )}
-
-                            {item.canCancel && (
-                              <button
-                                type="button"
-                                disabled={Boolean(rowActionByPhone[item.phone])}
-                                onClick={() => handleCancelRecipient(item)}
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-clay-wash hover:bg-rose-500/10 text-clay-deep border border-clay-line text-[11px] font-medium transition cursor-pointer disabled:opacity-50"
-                                title={
-                                  item.status === 'pacing'
-                                    ? 'Batalkan pesan ini. Pesan sedang dalam jeda aman dan akan dibuang sebelum dikirim.'
-                                    : 'Batalkan pesan ini. Pesan yang dibatalkan bisa di-Retry.'
-                                }
-                              >
-                                <Square className={`w-3 h-3 ${rowActionByPhone[item.phone] === 'cancel' ? 'animate-pulse' : ''}`} />
-                                <span>Stop</span>
-                              </button>
-                            )}
-
-                            {item.canRetry && (
-                              <button
-                                type="button"
-                                disabled={retryingPhones.has(item.phone)}
-                                onClick={() => handleRetryRecipient(item)}
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-honey-wash hover:bg-amber-500/20 text-honey text-honey border border-honey-line text-[11px] font-medium transition cursor-pointer disabled:opacity-50"
-                                title="Kirim ulang pesan ini"
-                              >
-                                <RotateCcw className={`w-3 h-3 ${retryingPhones.has(item.phone) ? 'animate-spin' : ''}`} />
-                                <span>Retry</span>
-                              </button>
-                            )}
-
-                            {item.canDelete ? (
-                              <button
-                                type="button"
-                                onClick={() => setDeletingRecipient({ id: item.id, phone: item.phone, name: item.name })}
-                                className="p-1.5 rounded-lg text-ink-faint hover:text-rose-500 hover:bg-clay-wash dark:hover:bg-rose-950/30 transition-colors cursor-pointer"
-                                title="Hapus nomor dari antrean lokal"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            ) : !item.canRetry && !item.canStart && !item.canCancel ? (
-                              <span className="text-[10px] text-ink-faint text-ink-faint italic">Terkunci</span>
-                            ) : null}
-                          </div>
-                        </td>
+                          </td>
                       </tr>
                     );
                   })
@@ -3063,7 +3326,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
         </div>
       )}
 
-      {/* Modal Buat / Edit Kampanye: Wizard 3 Langkah Interaktif */}
+      {/* Modal Buat / Edit Broadcast: Wizard 3 Langkah Interaktif */}
       <Dialog open={isWizardOpen} onOpenChange={(open) => {
         setIsWizardOpen(open);
         if (!open) {
@@ -3618,49 +3881,32 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                   </div>
                 </div>
 
-                {/* Prioritas Antrean */}
-                <div>
-                  <label className="block text-[11px] font-medium text-ink mb-1.5">
-                    Prioritas Antrean (Priority)
-                  </label>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setCampaignPriority('normal')}
-                      className={`flex items-start gap-2 p-2 rounded-lg border text-left transition ${
-                        campaignPriority === 'normal'
-                          ? 'bg-brand-wash border-brand text-brand-deep ring-1 ring-brand/30'
-                          : 'bg-surface border-line text-ink-muted hover:border-line-strong'
-                      }`}
-                    >
-                      <div className={`p-1 rounded shrink-0 ${campaignPriority === 'normal' ? 'bg-brand-wash text-brand-deep' : 'bg-surface-alt text-ink-muted'}`}>
-                        <Clock className="w-3.5 h-3.5" />
-                      </div>
-                      <div>
-                        <div className="text-[11px] font-semibold">Normal</div>
-                        <div className="text-[9px] text-ink-faint leading-tight">Antrean santai anti-ban</div>
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setCampaignPriority('high')}
-                      className={`flex items-start gap-2 p-2 rounded-lg border text-left transition ${
-                        campaignPriority === 'high'
-                          ? 'bg-honey-wash border-honey text-honey-deep ring-1 ring-honey/30'
-                          : 'bg-surface border-line text-ink-muted hover:border-line-strong'
-                      }`}
-                    >
-                      <div className={`p-1 rounded shrink-0 ${campaignPriority === 'high' ? 'bg-honey-wash text-honey' : 'bg-surface-alt text-ink-muted'}`}>
-                        <Zap className="w-3.5 h-3.5" />
-                      </div>
-                      <div>
-                        <div className="text-[11px] font-semibold">Prioritas (High)</div>
-                        <div className="text-[9px] text-ink-faint leading-tight">Salip antrean utama</div>
-                      </div>
-                    </button>
-                  </div>
-                </div>
+                {/* Izin penerima (opt-in). Prioritas antrean sengaja tidak ada lagi:
+                    wa-api selalu memasukkan pesan broadcast ke antrean normal supaya
+                    tidak melewati guard anti-ban. */}
+                <label className="flex items-start gap-2.5 p-2.5 rounded-lg border border-line bg-surface cursor-pointer hover:border-line-strong">
+                  <input
+                    type="checkbox"
+                    checked={campaignOptIn}
+                    onChange={(e) => setCampaignOptIn(e.target.checked)}
+                    className="mt-0.5 accent-brand"
+                  />
+                  <span className="text-[11px] text-ink">
+                    <span className="font-semibold block">Semua penerima sudah setuju menerima pesan dari kami</span>
+                    <span className="text-[10px] text-ink-muted leading-snug block mt-0.5">
+                      Contoh: mahasiswa atau pelanggan yang mendaftar sendiri, atau yang pernah chat lebih dulu. Jangan
+                      dicentang untuk nomor dari daftar beli, hasil scrape, atau sumber yang tidak jelas.
+                      {(() => {
+                        const pr = antibanInfo?.presets?.find((x) => x.id === activeAntibanPreset);
+                        const tanpa = pr?.kontakBaruTanpaOptIn?.maxPerHari;
+                        const penuh = pr?.kontakBaruPerHari;
+                        return tanpa && penuh && tanpa < penuh
+                          ? ` Bila dicentang, batas penerima baru naik dari ${tanpa} ke ${penuh} per hari; sisanya tetap antre dan dikirim hari berikutnya.`
+                          : ' Tanpa centang, batas penerima baru per hari lebih ketat; sisanya tetap antre dan dikirim hari berikutnya.';
+                      })()}
+                    </span>
+                  </span>
+                </label>
 
                 {/* Ringkasan Konfirmasi Pre-Flight & Estimasi Selesai */}
                 {(() => {
@@ -3669,8 +3915,9 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                   const activeSessionsCount = selectedSessionId === 'auto_rotate' 
                     ? Math.max(connected.length, 1) 
                     : 1;
-                  // Estimasi jeda rata-rata per pesan: 4 - 8 detik (anti-ban default ~5.5 detik per pesan per nomor)
-                  const avgDelaySec = 5.5;
+                  // Estimasi kasar: preset Broadcast wa-api menjeda 15-45 detik per pesan per nomor.
+                  // Kuota harian, anggaran penerima baru, dan jam kirim bisa menahan lebih lama.
+                  const avgDelaySec = 30;
                   const estTotalSeconds = Math.round((targetCount * avgDelaySec) / activeSessionsCount);
                   const estMinutes = Math.ceil(estTotalSeconds / 60);
 
@@ -3703,7 +3950,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                             {targetCount === 0 ? '0 menit' : estMinutes > 60 ? `~${(estMinutes / 60).toFixed(1)} jam` : `~${estMinutes} menit`}
                           </span>
                           <span className="text-ink-faint text-[10px] block mt-0.5">
-                            ({activeSessionsCount} sesi pengirim)
+                            ({activeSessionsCount} sesi pengirim; bisa lebih lama karena kuota harian dan jam kirim)
                           </span>
                         </div>
                       </div>
@@ -3902,6 +4149,141 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
       </Dialog>
 
       {/* Modal Konfirmasi Hapus Nomor dari Antrean */}
+      {/* Konfirmasi Abaikan Jam Kirim */}
+      <Dialog open={isBypassConfirmOpen} onOpenChange={(open) => !savingJamKirim && setIsBypassConfirmOpen(open)}>
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Abaikan jam kirim?</DialogTitle>
+          </DialogHeader>
+          <div className="py-2 text-xs text-ink-soft space-y-2">
+            <p>
+              Broadcast akan langsung dikirim walau di luar jam kirim
+              {antibanInfo?.jamKirim?.jendela
+                ? ` (${jamLabel(antibanInfo.jamKirim.jendela.mulai)}–${jamLabel(antibanInfo.jamKirim.jendela.selesai)})`
+                : ''}
+              , untuk{' '}
+              <strong className="text-ink">
+                {targetAntibanSession ? targetAntibanSession.name : `semua ${sesiSasaranAntiban().length} sesi Auto-Rotate`}
+              </strong>.
+            </p>
+            <p>
+              Pakai hanya untuk keadaan mendesak. Pesan massal larut malam paling sering dilaporkan sebagai spam.
+              Batas lain (pesan per hari, penerima baru, pemanasan nomor) tetap berlaku.
+            </p>
+            <p className="text-ink-muted">Matikan lagi setelah selesai. Setelan ini berlaku untuk semua broadcast di sesi tersebut.</p>
+          </div>
+          <DialogFooter className="gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={savingJamKirim}
+              onClick={() => setIsBypassConfirmOpen(false)}
+              className="text-xs"
+            >
+              Batal
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={savingJamKirim}
+              onClick={handleConfirmBypass}
+              className="text-xs"
+            >
+              {savingJamKirim ? 'Menyimpan...' : 'Ya, abaikan jam kirim'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Atur Jam Kirim Sesi */}
+      <Dialog open={Boolean(jamKirimForm)} onOpenChange={(open) => !open && !savingJamKirim && setJamKirimForm(null)}>
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Atur jam kirim broadcast</DialogTitle>
+          </DialogHeader>
+          {jamKirimForm && (
+            <div className="py-2 text-xs text-ink-soft space-y-3">
+              <p>
+                Broadcast hanya dikirim di antara jam ini ({antibanInfo?.jamKirim?.zona || 'WIB'}). Di luar jam,
+                pesan ditahan dan dikirim otomatis saat jam dibuka.
+              </p>
+              <div className="grid grid-cols-2 gap-3">
+                <label className="block">
+                  <span className="block text-[11px] font-medium text-ink mb-1">Mulai</span>
+                  <select
+                    value={jamKirimForm.mulai}
+                    onChange={(e) => setJamKirimForm((f) => ({ ...f, mulai: Number(e.target.value) }))}
+                    className="w-full h-8 px-2 rounded-lg bg-surface border border-line text-xs text-ink"
+                  >
+                    {Array.from({ length: 24 }, (_, h) => (
+                      <option key={h} value={h}>{jamLabel(h)}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block">
+                  <span className="block text-[11px] font-medium text-ink mb-1">Selesai</span>
+                  <select
+                    value={jamKirimForm.selesai}
+                    onChange={(e) => setJamKirimForm((f) => ({ ...f, selesai: Number(e.target.value) }))}
+                    className="w-full h-8 px-2 rounded-lg bg-surface border border-line text-xs text-ink"
+                  >
+                    {Array.from({ length: 24 }, (_, i) => i + 1).map((h) => (
+                      <option key={h} value={h}>{jamLabel(h)}</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              {antibanInfo?.jamKirim?.jendelaPreset && (
+                <p className="text-[11px] text-ink-muted">
+                  Bawaan preset: {jamLabel(antibanInfo.jamKirim.jendelaPreset.mulai)}–
+                  {jamLabel(antibanInfo.jamKirim.jendelaPreset.selesai)}.
+                  {antibanInfo.jamKirim.sumberJendela === 'sesi' ? ' Sesi ini sedang memakai jam khusus.' : ''}
+                </p>
+              )}
+              <p className="text-[11px] text-ink-muted">
+                Berlaku untuk{' '}
+                {targetAntibanSession ? targetAntibanSession.name : `semua ${sesiSasaranAntiban().length} sesi Auto-Rotate`}.
+              </p>
+            </div>
+          )}
+          <DialogFooter className="gap-2 sm:justify-between">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={savingJamKirim || antibanInfo?.jamKirim?.sumberJendela !== 'sesi'}
+              onClick={() => handleSaveJamKirimForm(true)}
+              className="text-xs"
+              title="Hapus jam khusus sesi dan kembali ke jam bawaan preset"
+            >
+              Ikuti preset
+            </Button>
+            <div className="flex gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={savingJamKirim}
+                onClick={() => setJamKirimForm(null)}
+                className="text-xs"
+              >
+                Batal
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={savingJamKirim}
+                onClick={() => handleSaveJamKirimForm(false)}
+                className="text-xs"
+              >
+                {savingJamKirim ? 'Menyimpan...' : 'Simpan'}
+              </Button>
+            </div>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={Boolean(deletingRecipient)} onOpenChange={(open) => !open && setDeletingRecipient(null)}>
         <DialogContent className="sm:max-w-xs">
           <DialogHeader>

@@ -4,8 +4,167 @@ Semua perubahan penting pada `wa-broadcast-dashboard` didokumentasikan di file i
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/).
 
 Dashboard ini adalah antarmuka operator untuk gateway `wa-api`. Perubahan yang
-menyentuh perilaku pengiriman (status antrean, jeda, whitelist penerima) harus
-dicatat di sini karena berdampak langsung ke kampanye yang sedang berjalan.
+menyentuh perilaku pengiriman (status antrean, jeda, opt-in) harus
+dicatat di sini karena berdampak langsung ke broadcast yang sedang berjalan.
+
+---
+
+## [Unreleased] — Jam kirim & aturan anti-ban dari wa-api 566e1ad, tabel antrean dirapikan
+
+### Added
+
+- Panel **Aturan anti-ban** di tampilan antrean, dari `GET /sessions/:id/antiban/settings`:
+  jam kirim (preset/khusus sesi, buka/tutup, kapan dibuka lagi), pesan terkirim hari
+  ini dan jam ini terhadap batasnya, penerima baru hari ini, dan pemanasan nomor.
+  Kartu yang sedang menahan pengiriman diberi warna peringatan.
+- Sakelar **Abaikan jam kirim** (dengan dialog konfirmasi) dan modal **Atur jam**
+  (jendela khusus sesi, atau "Ikuti preset"), lewat `PATCH .../antiban/settings`
+  `{ jamKirim }`. Di mode Auto-Rotate berlaku ke semua sesi terhubung.
+- Banner jeda membedakan jeda jam kirim (`pauseBatchOnly`: hanya broadcast yang
+  ditahan) dan menawarkan tombol Abaikan jam kirim; badge header "Menunggu jam kirim".
+- Hitung mundur jeda per pesan di kolom Status (ikon jam berputar + bilah progres),
+  memakai `pacingSince` dan `serverNow`; polling 2,5 detik selama ada pesan berjalan.
+
+### Changed
+
+- Tabel antrean: kolom "Broadcast / Pesan" dan "Variabel Khusus" digabung menjadi
+  "Pesan"; status dan jamnya satu baris (tanggal lengkap di tooltip); tombol aksi
+  menjadi ikon dengan tooltip dan `aria-label`.
+- Ganti preset memakai `PATCH .../antiban/settings` (tidak menghapus jam kirim khusus
+  sesi). Keterangan preset diambil dari angka wa-api; badge preset yang dobel dengan
+  dropdown dihapus; preset Custom ditampilkan bila aktif.
+- Status sesi pengirim di header antrean kini nyata (sebelumnya selalu "Terkoneksi").
+- Jeda level sesi tidak lagi mengubah tombol header menjadi "Lanjutkan Antrean"
+  (tombol itu membuka jeda batch, jadi tidak berpengaruh pada jeda sesi).
+- Polling antrean berhenti saat broadcast selesai (`summary.done` untuk batch yang
+  dibuka); status dibaca terbaru lewat tombol Refresh Status. Retry, Start, atau
+  Kirim Sisa Target menghidupkannya lagi. Saat dijeda polling tiap 15 detik
+  (sebelumnya 5 detik terus-menerus, termasuk untuk broadcast yang sudah selesai).
+- Label opt-in: "Semua penerima sudah setuju menerima pesan dari kami" dengan contoh
+  dan angka batas dari preset; badge daftar "Penerima setuju".
+
+### Fixed
+
+- `AlertTriangle` dipakai di wizard langkah 3 tanpa di-import: halaman error saat
+  sesi berprofil Fresh dipilih.
+
+### Catatan deploy
+
+- Butuh wa-api ≥ 566e1ad (`/antiban/settings`, `pacingSince`, `serverNow`,
+  `pauseBatchOnly`). Tanpa migrasi baru.
+
+---
+
+## [Unreleased] — Sinkron dengan wa-api 50c1e13 + 226fad5, istilah "broadcast"
+
+wa-api menyelesaikan tugas di `docs/tugas-wa-api-2026-12.md`: jeda/clear batch
+kini menahan pesan pacing dan antrean prioritas, pesan ber-batch selalu antrean
+normal, dan ada endpoint ringkasan/statistik. Dashboard menyesuaikan.
+
+### Added
+
+- Polling antrean broadcast memakai `GET /batches/:id/summary` (status seluruh
+  penerima, `done`, `isPaused`) ditambah daftar `fields=lite` untuk halaman tabel.
+  Statistik terkirim/gagal dan status **Selesai** kini dihitung atas semua
+  penerima, bukan 50 nomor di halaman tabel; broadcast >50 penerima kini bisa selesai.
+- Centang **opt-in** di wizard broadcast (kolom baru `wa_campaigns.opt_in`,
+  migrasi `2026_12_01_000013`), diteruskan sebagai `optIn` ke `send-bulk`. Badge
+  "Opt-in" di daftar broadcast.
+- Info **Batas anti-ban** di tabel antrean: penerima baru hari ini / anggaran,
+  jam kirim (dan kapan dibuka lagi), penghentian karena lonjakan blokir.
+  Disegarkan tiap menit.
+- Tombol **Lanjutkan Sesi** di banner jeda sesi, hanya untuk jeda manual
+  (`pauseSource: 'manual'`). Banner menyebut asal jeda (operator/guard).
+- Halaman Dashboard memakai `GET /messages/stats` (7 hari, per jam): Antrean
+  Aktif, Terkirim Hari Ini, Tingkat Pengiriman, grafik 12 jam, dan daftar
+  broadcast terbaru (dengan nama broadcast dari dashboard).
+- Inbox: daftar percakapan dilengkapi `GET /inbound/conversations?chatType=private`
+  (200 percakapan terbaru, `inboundCount` = jumlah seluruh pesan masuk). Jendela
+  arsip `/inbound` dipangkas dari 3 ke 1 halaman; jenis pesan terakhir tetap dari situ.
+- Tes: `CampaignOptInTest` (2), penggabungan percakapan (unit + fitur).
+
+### Changed
+
+- Istilah **"kampanye" diganti "broadcast"** di seluruh teks UI, pesan galat
+  backend, alasan jeda yang dikirim ke wa-api, dan komentar kode.
+- Pilihan **Prioritas Antrean** (Normal/High) di wizard dan badge "High" dihapus:
+  wa-api selalu memasukkan pesan ber-`batchId` ke antrean normal. Kirim ulang
+  satuan dan penyerahan satu per satu juga tidak lagi mengirim `priority`.
+- Estimasi durasi di wizard memakai jeda rata-rata 30 detik (preset Broadcast
+  15-45 detik) dan menyebut kuota harian/jam kirim. Label preset di toolbar
+  disesuaikan.
+
+### Removed
+
+- **Whitelist penerima** (toggle "Penerima lolos handshake" dan kolom Whitelist)
+  beserta `fetchBatchApproval`/`approveBatchRecipients`/`revokeBatchApproval`:
+  `contact-graph/batch` wa-api tidak berpengaruh lagi sejak anggaran kontak baru.
+
+### Catatan deploy
+
+- Jalankan `php artisan migrate --force` (kolom `opt_in`).
+- Butuh wa-api ≥ 226fad5. Pada wa-api lama, `/batches/:id/summary` dan
+  `/messages/stats` 404: tabel antrean dan Dashboard akan menampilkan galat.
+
+---
+
+## [Unreleased] — Media template permanen, Inbox dari arsip wa-api, Info Koneksi
+
+Tindak lanjut audit `docs/audit-fungsi-halaman-2026-12.md` (temuan #1, #5, #7,
+#13, #15) sesuai keputusan: media di Laravel, Inbox langsung dari arsip
+`/inbound`, Settings dipangkas menjadi info koneksi.
+
+### Added
+
+- **`POST /api/crm/media`** (`CrmController::uploadMedia`): unggah media
+  template ke disk `public` Laravel (`storage/app/public/media/<hash-user>/`,
+  nama UUID, maks 16 MB, daftar putih MIME berdasarkan isi berkas; SVG/HTML
+  ditolak). wa-api mengunduhnya dari `APP_URL/storage/...` saat mengirim.
+- Pembersihan berkas: media lokal dihapus saat template dihapus atau medianya
+  diganti, kecuali masih dipakai template lain milik pengguna yang sama.
+- Penanda `mediaEphemeral` pada template yang medianya masih di
+  `/api/v1/media/` wa-api (TTL 6 jam). Templates menampilkan "Media
+  kedaluwarsa, unggah ulang", dan Broadcast menolak memulai blast dengan
+  template seperti itu.
+- Inbox diperbarui otomatis tiap 20 detik selama tab terlihat (daftar dan utas
+  yang terbuka); utas tidak menggulir sendiri bila isinya tidak berubah.
+- Tes: `TemplateMediaTest` (8), Inbox ditulis ulang untuk sumber wa-api,
+  termasuk pesan grup tidak bercampur dan token OTP disamarkan.
+
+### Changed
+
+- **Inbox membaca arsip `/inbound` wa-api**, bukan `wa_inbound_messages`.
+  Hanya `chatType=private`: arsip wa-api juga memuat pesan grup dengan
+  `fromPhone` pengirimnya, dan endpoint `/inbound/conversation(s)` tidak bisa
+  menyaringnya. Daftar percakapan disusun dari jendela 600 pesan masuk terbaru
+  (cache 15 detik) ditambah ringkasan pesan keluar. Token OTP disamarkan di
+  server sebelum dikirim ke browser.
+- **Webhook `message.received` hanya untuk Reverse OTP**: pesan tidak lagi
+  disalin ke `wa_inbound_messages`. Tabel dan barisnya dibiarkan sebagai arsip
+  historis.
+- **Balasan Inbox dikirim `priority: 'high'`** sehingga tidak antre di belakang
+  blast dan tidak ikut tertahan jeda kampanye.
+- **Settings → "Info Koneksi"**: hanya menampilkan URL API, API key tersamar,
+  akun, daftar sesi, URL dashboard, dan URL webhook untuk didaftarkan di
+  wa-api. Form pengaturan gateway (Google OAuth, pendaftaran) dihapus; diubah
+  lewat panel wa-api. Panduan origin/callback Google yang keliru ikut hilang.
+- `MediaUploadField` menerima `uploader`; Templates memakai storage dashboard,
+  Playground tetap memakai `/media/upload` wa-api (sekali kirim).
+
+### Removed
+
+- `php artisan inbox:backfill` beserta tesnya dan konfigurasi
+  `WA_API_BACKFILL_KEY`: tidak ada lagi tabel lokal yang perlu diisi.
+- `fetchRemoteSettings()` / `updateRemoteSettings()` di `lib/api.js`.
+
+### Catatan operasional
+
+- **Wajib** `php artisan storage:link` di setiap instalasi, dan `APP_URL` harus
+  bisa dijangkau server wa-api.
+- Template media lama (URL `/api/v1/media/...`) harus diunggah ulang. Di dev
+  ada 2 template seperti itu.
+- Bila wa-api tidak terjangkau, Inbox menampilkan galat 502; tidak ada salinan
+  lokal sebagai cadangan.
 
 ---
 

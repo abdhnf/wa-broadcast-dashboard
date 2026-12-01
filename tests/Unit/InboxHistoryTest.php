@@ -2,7 +2,6 @@
 
 namespace Tests\Unit;
 
-use App\Models\WaInboundMessage;
 use App\Services\InboxHistory;
 use Tests\TestCase;
 
@@ -80,21 +79,74 @@ class InboxHistoryTest extends TestCase
         $this->assertSame('Kantor Pusat', $hasil['location']['name']);
     }
 
-    public function test_pesan_masuk_dipetakan_dengan_direction_in(): void
+    public function test_pesan_masuk_dipetakan_dari_arsip_wa_api(): void
     {
-        $pesan = new WaInboundMessage([
+        $hasil = InboxHistory::petakanMasuk([
+            'id' => 'inb_9',
             'type' => 'text',
             'text' => 'Halo',
-            'received_at' => '2026-11-15 10:00:00',
+            'raw' => '{"besar":"sekali"}',
+            'receivedAt' => '2026-11-15T03:00:00.000Z',
         ]);
-        $pesan->id = 9;
-
-        $hasil = InboxHistory::petakanMasuk($pesan);
 
         $this->assertSame('in', $hasil['direction']);
-        $this->assertSame('in:9', $hasil['id']);
+        $this->assertSame('in:inb_9', $hasil['id']);
         $this->assertSame('2026-11-15T10:00:00+07:00', $hasil['at']);
         $this->assertNull($hasil['status']);
+        $this->assertArrayNotHasKey('raw', $hasil, 'payload mentah tidak boleh ikut ke browser');
+    }
+
+    public function test_penyamar_diterapkan_ke_teks_dan_caption(): void
+    {
+        $hasil = InboxHistory::petakanMasuk(
+            ['id' => 'x', 'text' => 'OTP RAHASIA1', 'mediaCaption' => 'kode RAHASIA2', 'receivedAt' => null],
+            fn (?string $t) => $t === null ? null : '[disamarkan]',
+        );
+
+        $this->assertSame('[disamarkan]', $hasil['text']);
+        $this->assertSame('[disamarkan]', $hasil['caption']);
+    }
+
+    public function test_ringkasan_masuk_per_nomor_dengan_jumlah_dan_nama(): void
+    {
+        // Urutan wa-api: terbaru lebih dulu.
+        $ringkas = InboxHistory::ringkasMasuk([
+            ['id' => 'a', 'sessionId' => 's1', 'fromPhone' => '6281', 'pushName' => null, 'text' => 'terbaru', 'receivedAt' => '2026-11-15T05:00:00Z'],
+            ['id' => 'b', 'sessionId' => 's1', 'fromPhone' => '6281', 'pushName' => 'Budi', 'text' => 'lama', 'receivedAt' => '2026-11-15T04:00:00Z'],
+            ['id' => 'c', 'sessionId' => 's2', 'fromPhone' => '6281', 'pushName' => 'Budi', 'text' => 'sesi lain', 'receivedAt' => '2026-11-15T03:00:00Z'],
+            ['id' => 'd', 'sessionId' => 's1', 'fromPhone' => null, 'text' => 'tanpa nomor'],
+        ]);
+
+        $this->assertCount(2, $ringkas, 'sesi berbeda = percakapan berbeda; baris tanpa nomor dilewati');
+        $satu = $ringkas[InboxHistory::kunci('s1', '6281')];
+        $this->assertSame('terbaru', $satu['lastText']);
+        $this->assertSame(2, $satu['inboundCount']);
+        $this->assertSame('Budi', $satu['name'], 'nama diambil dari pesan lain bila pesan terakhir tanpa nama');
+        $this->assertSame('in', $satu['lastDirection']);
+    }
+
+    public function test_daftar_percakapan_wa_api_melengkapi_jendela_arsip(): void
+    {
+        $jendela = InboxHistory::ringkasMasuk([
+            ['id' => 'a', 'sessionId' => 's1', 'fromPhone' => '6281', 'pushName' => 'Budi', 'type' => 'image', 'mediaCaption' => 'foto', 'receivedAt' => '2026-11-15T05:00:00Z'],
+        ]);
+
+        $gabung = InboxHistory::gabungPercakapan($jendela, [
+            ['sessionId' => 's1', 'fromPhone' => '6281', 'pushName' => 'Budi', 'lastText' => null, 'lastAt' => '2026-11-15T05:00:00Z', 'total' => 42],
+            ['sessionId' => 's1', 'fromPhone' => '6282', 'pushName' => 'Sari', 'lastText' => 'kode 123456', 'lastAt' => '2026-11-01T01:00:00Z', 'total' => 3],
+            ['sessionId' => 's2', 'fromPhone' => '6283', 'pushName' => null, 'lastText' => 'sesi lain', 'lastAt' => '2026-11-01T01:00:00Z', 'total' => 1],
+        ], fn (?string $t) => $t === null ? null : str_replace('123456', '[disamarkan]', $t), 's1');
+
+        $this->assertCount(2, $gabung, 'percakapan sesi lain disaring bila sesi dipilih');
+        $lama = $gabung[InboxHistory::kunci('s1', '6281')];
+        $this->assertSame('image', $lama['lastType'], 'baris yang ada di jendela tetap memakai jenis pesannya');
+        $this->assertSame(42, $lama['inboundCount'], 'jumlah pesan masuk dari total wa-api');
+
+        $baru = $gabung[InboxHistory::kunci('s1', '6282')];
+        $this->assertSame('kode [disamarkan]', $baru['lastText']);
+        $this->assertSame('text', $baru['lastType']);
+        $this->assertSame(3, $baru['inboundCount']);
+        $this->assertSame('2026-11-01T08:00:00+07:00', $baru['lastAt']);
     }
 
     public function test_pesan_bertimestamp_sama_menaruh_masuk_lebih_dulu(): void

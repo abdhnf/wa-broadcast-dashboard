@@ -3,7 +3,6 @@
 namespace App\Http\Controllers;
 
 use App\Models\WaCampaign;
-use App\Models\WaInboundMessage;
 use App\Services\ReverseOtp;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -189,18 +188,17 @@ class WaWebhookController extends Controller
     }
 
     /**
-     * Simpan pesan masuk.
+     * Tangani pesan masuk: cocokkan dengan challenge Reverse OTP.
      *
-     * `user_id` diambil dari payload — wa-api mengirimnya karena hanya dia yang
-     * tahu pemilik sesi. Sebelumnya dashboard menebaknya dari kampanye terakhir
-     * yang memakai sesi itu, dan hasilnya `unmapped` untuk semua pesan yang
-     * datang di luar kampanye (yaitu hampir semuanya), sehingga inbox tidak
-     * pernah tampil untuk pemiliknya.
+     * Pesan TIDAK lagi disalin ke `wa_inbound_messages`. Inbox membaca arsip
+     * `/inbound` wa-api langsung, jadi salinan lokal hanya menjadi sumber
+     * kebenaran kedua yang bisa berbeda isinya. Tabel lama dibiarkan sebagai
+     * arsip historis (tidak ditulis lagi).
+     *
+     * `user_id` diambil dari payload — hanya wa-api yang tahu pemilik sesi.
+     * Payload tanpa `userId` tidak bisa dicocokkan dengan challenge siapa pun.
      *
      * Mengembalikan `true` bila pesan ini memverifikasi sebuah challenge.
-     * Pemanggil tidak lagi memakainya untuk penyamaran — `tokenDikenal()`
-     * menjawab pertanyaan itu lebih tepat — tetapi tetap berguna sebagai
-     * penanda di kolom `raw`.
      */
     private function handleMessageReceived(array $data): bool
     {
@@ -212,75 +210,22 @@ class WaWebhookController extends Controller
 
         $userId = (string) ($data['userId'] ?? '');
         if ($userId === '') {
-            // Payload lama (dikirim sebelum wa-api menyertakan userId) tetap
-            // disimpan, tetapi ditandai supaya bisa ditemukan dan dipetakan
-            // ulang — bukan dibuang, karena pesannya sudah terlanjur diterima.
-            $userId = 'unmapped';
+            Log::warning('Webhook message.received tanpa userId; Reverse OTP dilewati.', [
+                'session_id' => $sessionId,
+            ]);
+
+            return false;
         }
 
-        // Reverse OTP dicoba LEBIH DULU, sebelum pesan disimpan.
-        //
-        // Bukan karena urutan penyimpanan berbahaya, tetapi karena hasilnya
-        // menentukan apakah pesan ini perlu ditangani lebih lanjut. Pencocokan
-        // hanya membaca token dan nomor; pesan biasa (mayoritas) langsung
-        // dilewati tanpa biaya berarti.
-        $terverifikasi = $this->cobaVerifikasiOtp($userId, $data);
-
-        // Teks disamarkan SEBELUM disimpan.
-        //
-        // Verifikasi sudah selesai di atas, jadi nilai aslinya tidak dibutuhkan
-        // lagi. Yang tersisa di database hanyalah riwayat: menyimpan token
-        // mentah di `wa_inbound_messages.text` berarti token yang belum
-        // terpakai (masa berlaku 5 menit) bisa dipakai siapa pun yang bisa
-        // membaca tabel itu. Log webhook (`wa_webhook_events.payload`) memakai
-        // salinan yang sudah disamarkan dengan alasan yang sama.
-        //
-        // `tokenDikenal()` memeriksa database alih-alih menebak dari bentuk,
-        // karena bentuk telanjang tidak bisa dibedakan dari kata biasa. Pesan
-        // yang bukan token tidak menghasilkan query tambahan.
-        $teksSimpan = ReverseOtp::samarkanToken(
-            $data['text'] ?? null,
-            ReverseOtp::tokenDikenal($userId, $data['text'] ?? null),
-        );
-        $captionSimpan = ReverseOtp::samarkanToken(
-            $data['mediaCaption'] ?? null,
-            ReverseOtp::tokenDikenal($userId, $data['mediaCaption'] ?? null),
-        );
-
-        WaInboundMessage::updateOrCreate(
-            [
-                'session_id' => $sessionId,
-                'wa_message_id' => $data['waMessageId'] ?? null,
-            ],
-            [
-                'user_id' => $userId,
-                'wa_inbound_id' => $data['id'] ?? null,
-                'from_phone' => $data['from'] ?? null,
-                'from_jid' => $data['fromJid'] ?? null,
-                'push_name' => $data['pushName'] ?? null,
-                'chat_type' => $data['chatType'] ?? 'private',
-                'type' => $data['type'] ?? 'text',
-                'text' => $teksSimpan,
-                'media_mime' => $data['mediaMime'] ?? null,
-                'media_caption' => $captionSimpan,
-                'raw' => array_merge($data, [
-                    'text' => $teksSimpan,
-                    'mediaCaption' => $captionSimpan,
-                    'otp_verified' => $terverifikasi,
-                ]),
-                'received_at' => $data['receivedAt'] ?? now(),
-            ],
-        );
-
-        return $terverifikasi;
+        return $this->cobaVerifikasiOtp($userId, $data);
     }
 
     /**
      * Cocokkan pesan dengan challenge OTP yang menunggu.
      *
-     * Kegagalan di sini TIDAK boleh menggagalkan penyimpanan pesan: pesan tetap
-     * berharga untuk inbox, dan melempar akan membuat wa-api mencoba ulang
-     * seluruh event hanya karena pencocokan OTP bermasalah.
+     * Kegagalan di sini tidak dilempar: melempar membuat wa-api mencoba ulang
+     * seluruh event, padahal galat pencocokan (mis. data challenge rusak)
+     * tidak akan sembuh dengan sendirinya.
      */
     private function cobaVerifikasiOtp(string $userId, array $data): bool
     {
@@ -316,7 +261,7 @@ class WaWebhookController extends Controller
     }
 
     /**
-     * Perbarui hitungan kampanye dari perubahan status pesan.
+     * Perbarui hitungan broadcast dari perubahan status pesan.
      *
      * Dihitung dari status yang dilaporkan, bukan dihitung ulang dari tabel
      * pesan: dashboard tidak menyimpan setiap pesan keluar, hanya agregatnya.
