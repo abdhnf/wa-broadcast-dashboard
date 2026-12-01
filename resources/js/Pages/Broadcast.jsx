@@ -64,6 +64,8 @@ import {
   pauseQueue,
   resumeQueue,
   retryMessage,
+  startMessage,
+  cancelMessage,
   sendLocation,
   sendMedia,
   sendText,
@@ -83,6 +85,12 @@ const QUEUE_RUNNING_STATUSES = ['queued', 'pending', 'pacing', 'sending'];
 const QUEUE_SUCCESS_STATUSES = ['sent', 'delivered', 'read'];
 const QUEUE_FAILURE_STATUSES = ['failed', 'invalid_number', 'not_registered'];
 const QUEUE_CANCELLED_STATUSES = ['cancelled'];
+// Aksi per pesan mengikuti aturan wa-api (`session-manager.ts`):
+// - Start satuan hanya untuk pesan yang masih menunggu giliran. `pacing` sudah
+//   dikerjakan loop pengiriman, jadi menyalinnya lagi akan mengirim dua kali.
+// - Stop satuan berlaku sampai `pacing`; `sending` sudah di tangan socket.
+const QUEUE_STARTABLE_STATUSES = ['queued', 'pending'];
+const QUEUE_CANCELLABLE_STATUSES = ['queued', 'pending', 'pacing'];
 const QUEUE_PAGE_SIZE = 50;
 
 /**
@@ -98,6 +106,51 @@ const QUEUE_PAGE_SIZE = 50;
  */
 const resolveBatchId = (campaign) =>
   campaign?.batchId || (campaign?.id != null ? `camp_${campaign.id}` : null);
+
+/**
+ * Batalkan satu per satu pesan batch yang masih lolos setelah `clearBatch`.
+ *
+ * `POST /batches/:id/clear` di wa-api hanya mengosongkan antrean blast di
+ * memori. Dua jenis pesan lolos darinya:
+ *   - pesan yang sedang `pacing` (jeda aman sampai 60 detik) — tetap terkirim;
+ *   - pesan kampanye berprioritas tinggi, yang berada di antrean prioritas.
+ * Stop satuan (`POST /messages/:id/cancel`) menangani keduanya, termasuk
+ * penandaan pesan pacing supaya dibuang tepat sebelum dikirim.
+ *
+ * Selalu membaca halaman pertama: pesan yang berhasil dibatalkan keluar dari
+ * filter, jadi offset tidak perlu digeser. Berhenti bila satu putaran tidak
+ * membatalkan apa pun, supaya pesan yang menolak dibatalkan tidak membuat loop.
+ */
+async function cancelBatchLeftovers(batchId, reason) {
+  const MAX_ROUNDS = 25; // 25 x 200 = 5000, batas antrean kampanye
+  const result = { cancelled: 0, failed: 0 };
+  const rejected = new Set();
+  for (let round = 0; round < MAX_ROUNDS; round += 1) {
+    let rows;
+    try {
+      rows = await fetchMessages('all', {
+        batchId,
+        status: QUEUE_CANCELLABLE_STATUSES,
+        limit: 200,
+      });
+    } catch {
+      break;
+    }
+    const pending = rows.filter((m) => m?.id && !rejected.has(m.id));
+    if (pending.length === 0) break;
+    for (const m of pending) {
+      try {
+        await cancelMessage(m.id, reason);
+        result.cancelled += 1;
+      } catch {
+        rejected.add(m.id);
+      }
+    }
+    if (pending.every((m) => rejected.has(m.id))) break;
+  }
+  result.failed = rejected.size;
+  return result;
+}
 
 // Penyerahan antrean kampanye ke gateway.
 //   true  -> satu request per 500 penerima lewat POST /messages/send-bulk (payload
@@ -804,6 +857,59 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     }
   };
 
+  // Aksi Start/Stop satuan yang sedang berjalan, per nomor: { [phone]: 'start' | 'cancel' }
+  const [rowActionByPhone, setRowActionByPhone] = useState({});
+  // Info non-galat hasil aksi antrean (mis. start satuan saat antrean dijeda).
+  const [queueNotice, setQueueNotice] = useState('');
+
+  const runRowAction = async (item, action, fn) => {
+    if (!item?.phone || rowActionByPhone[item.phone]) return;
+    setRowActionByPhone((prev) => ({ ...prev, [item.phone]: action }));
+    setQueueError('');
+    setQueueNotice('');
+    try {
+      await fn();
+    } catch (err) {
+      setQueueError(err?.message || 'Aksi pada pesan ini gagal di wa-api.');
+    } finally {
+      setRowActionByPhone((prev) => {
+        const next = { ...prev };
+        delete next[item.phone];
+        return next;
+      });
+      void loadLiveQueue();
+    }
+  };
+
+  /**
+   * Start satuan: kirim pesan ini sekarang, mendahului antrean.
+   *
+   * Lolos dari jeda kampanye maupun jeda sesi, tetapi guard anti-ban dan jeda
+   * aman tetap berlaku — bila guard menahannya, pesan kembali ke depan antrean
+   * dan statusnya tetap `queued`.
+   */
+  const handleStartRecipient = (item) => runRowAction(item, 'start', async () => {
+    const res = await startMessage(item.messageId);
+    if (res?.antreanDijeda || queuePaused) {
+      setQueueNotice(
+        `Pesan ke ${item.phone} didahulukan. Antrean lain tetap dijeda; guard anti-ban dan jeda aman tetap berlaku.`
+      );
+    } else {
+      setQueueNotice(`Pesan ke ${item.phone} dipindah ke depan antrean.`);
+    }
+  });
+
+  /** Stop satuan: batalkan pesan ini. Pesan yang dibatalkan bisa di-Retry. */
+  const handleCancelRecipient = (item) => runRowAction(item, 'cancel', async () => {
+    await cancelMessage(
+      item.messageId,
+      `Dihentikan dari kampanye "${selectedCampaign?.name || ''}"`
+    );
+    persistQueue(
+      recipientQueue.map((q) => (q.phone === item.phone ? { ...q, status: 'cancelled' } : q))
+    );
+  });
+
   // Handler Hapus Nomor dari Antrean dengan fallback pencocokan id / phone
   const handleRemoveRecipient = (target) => {
     const targetId = typeof target === 'object' ? target.id : target;
@@ -1252,6 +1358,12 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
       const isFailed = QUEUE_FAILURE_STATUSES.includes(realStatus);
       const isCancelled = QUEUE_CANCELLED_STATUSES.includes(realStatus);
       const canRetry = (isFailed || isCancelled) && !isRunning;
+      // Start/Stop satuan hanya berdasar status LIVE dari gateway dan id pesan
+      // asli. Status `pending` hasil tebakan lokal (baris belum terbaca dari
+      // wa-api) tidak cukup: aksinya bisa mengenai pesan yang sudah berubah.
+      const liveMessageId = live?.id || null;
+      const canStart = Boolean(liveMessageId && QUEUE_STARTABLE_STATUSES.includes(live?.status));
+      const canCancel = Boolean(liveMessageId && QUEUE_CANCELLABLE_STATUSES.includes(live?.status));
       const mergedCustom = resolveRecipientCustom(item);
 
       const rawSession = live?.sessionId || item.session || selectedCampaign?.sessionUsed || 'Auto-Rotate';
@@ -1270,6 +1382,8 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
         liveData: isCampaignStarted ? (live || null) : null,
         canDelete,
         canRetry,
+        canStart,
+        canCancel,
       };
     });
   }, [selectedCampaign, recipientQueue, queueMessages, sending, contacts]);
@@ -1625,10 +1739,17 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
 
     try {
       if (campBatchId) {
+        const reason = `Kampanye "${selectedCampaign.name}" dihentikan oleh pengguna`;
         // Bersihkan hanya antrean yang berasosiasi dengan batchId kampanye ini!
         try {
-          await clearBatch(campBatchId, `Kampanye "${selectedCampaign.name}" dihentikan oleh pengguna`);
+          await clearBatch(campBatchId, reason);
         } catch {}
+        const leftover = await cancelBatchLeftovers(campBatchId, reason);
+        if (leftover.failed > 0) {
+          setQueueError(
+            `${leftover.failed} pesan tidak bisa dihentikan (kemungkinan sudah sedang dikirim). Periksa status di tabel.`
+          );
+        }
       } else {
         // Fallback: jika belum ada batchId, bersihkan per sesi pengirim
         const fromQueue = queueMessages.map((m) => m.sessionId).filter(Boolean);
@@ -1714,6 +1835,9 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
         setQueuePaused(true);
         setSessionPauseInfo({
           reason: res?.pauseReason,
+          // true = dijeda dengan "Jeda Semua" di Live Monitor wa-api: balasan
+          // chatbot/inbox (antrean prioritas) ikut tertahan.
+          pauseAll: Boolean(res?.pauseAll),
           pendingCount: res?.pendingCount ?? 0,
           byStatus: res?.byStatus,
           totalMessages: res?.totalMessages,
@@ -2450,6 +2574,32 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
             </div>
           )}
 
+          {queueNotice && (
+            <div className="flex items-start justify-between gap-2 p-2.5 rounded-lg bg-surface-alt border border-line text-[11px] text-ink-soft">
+              <span>{queueNotice}</span>
+              <button
+                type="button"
+                onClick={() => setQueueNotice('')}
+                className="text-ink-faint hover:text-ink cursor-pointer"
+                aria-label="Tutup pemberitahuan"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {sessionPauseInfo && (
+            <div className="p-2.5 rounded-lg bg-honey-wash border border-honey-line text-[11px] text-honey">
+              <span className="font-medium">
+                Sesi pengirim dijeda{sessionPauseInfo.pauseAll ? ' (semua antrean, termasuk balasan chatbot/inbox)' : ''}
+              </span>
+              {sessionPauseInfo.reason ? `: ${sessionPauseInfo.reason}.` : '.'}{' '}
+              Jeda ini dipasang di level sesi (Live Monitor wa-api atau guard anti-ban), jadi tombol
+              Lanjutkan di sini hanya membuka jeda kampanye. Gunakan Start pada baris untuk
+              mengirim satu pesan lebih dulu.
+            </div>
+          )}
+
           {/* Filter Toolbar Antrean */}
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5 bg-surface  p-3 rounded-lg border border-line border-line text-xs">
             <div className="flex flex-wrap items-center gap-2">
@@ -2806,6 +2956,36 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                         </td>
                         <td className="py-2.5 px-4 text-right">
                           <div className="inline-flex items-center justify-end gap-1.5">
+                            {item.canStart && (
+                              <button
+                                type="button"
+                                disabled={Boolean(rowActionByPhone[item.phone])}
+                                onClick={() => handleStartRecipient(item)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-brand-wash/60 dark:bg-brand/15 hover:bg-brand-wash text-brand-deep dark:text-brand border border-brand-line text-[11px] font-medium transition cursor-pointer disabled:opacity-50"
+                                title="Kirim pesan ini sekarang, walau antrean dijeda. Guard anti-ban tetap berlaku."
+                              >
+                                <Play className={`w-3 h-3 ${rowActionByPhone[item.phone] === 'start' ? 'animate-pulse' : ''}`} />
+                                <span>Start</span>
+                              </button>
+                            )}
+
+                            {item.canCancel && (
+                              <button
+                                type="button"
+                                disabled={Boolean(rowActionByPhone[item.phone])}
+                                onClick={() => handleCancelRecipient(item)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-clay-wash hover:bg-rose-500/10 text-clay-deep border border-clay-line text-[11px] font-medium transition cursor-pointer disabled:opacity-50"
+                                title={
+                                  item.status === 'pacing'
+                                    ? 'Batalkan pesan ini. Pesan sedang dalam jeda aman dan akan dibuang sebelum dikirim.'
+                                    : 'Batalkan pesan ini. Pesan yang dibatalkan bisa di-Retry.'
+                                }
+                              >
+                                <Square className={`w-3 h-3 ${rowActionByPhone[item.phone] === 'cancel' ? 'animate-pulse' : ''}`} />
+                                <span>Stop</span>
+                              </button>
+                            )}
+
                             {item.canRetry && (
                               <button
                                 type="button"
@@ -2828,7 +3008,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
-                            ) : !item.canRetry ? (
+                            ) : !item.canRetry && !item.canStart && !item.canCancel ? (
                               <span className="text-[10px] text-ink-faint text-ink-faint italic">Terkunci</span>
                             ) : null}
                           </div>

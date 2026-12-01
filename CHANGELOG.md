@@ -9,6 +9,46 @@ dicatat di sini karena berdampak langsung ke kampanye yang sedang berjalan.
 
 ---
 
+## [Unreleased] — Antrean kampanye: Start & Stop satuan
+
+Menyesuaikan dashboard dengan wa-api `0c04e88` ("jeda semua, start & stop
+satuan di Live Monitor").
+
+### Added
+
+- **Tombol Start per baris antrean** (`Broadcast.jsx`, `startMessage()` di
+  `lib/api.js` → `POST /messages/:id/start`). Mengirim satu pesan `queued`/
+  `pending` lebih dulu walau kampanye atau sesinya dijeda; pesan lain tetap
+  tertahan. Guard anti-ban dan jeda aman tetap berlaku, jadi pesan bisa saja
+  tetap `queued` bila guard menahannya.
+- **Tombol Stop per baris antrean** (`cancelMessage()` →
+  `POST /messages/:id/cancel`). Berlaku untuk `queued`/`pending`/`pacing`;
+  pesan yang sedang pacing dibuang gateway tepat sebelum dikirim. Pesan yang
+  dibatalkan bisa di-Retry.
+- **Keterangan jeda level sesi.** Bila sesi pengirim dijeda dari Live Monitor
+  wa-api atau oleh guard, alasannya tampil di atas tabel antrean, termasuk
+  penanda `pauseAll` (balasan chatbot/inbox ikut tertahan). Tombol Lanjutkan di
+  dashboard hanya membuka jeda kampanye, dan sekarang hal itu dijelaskan.
+
+### Fixed
+
+- **Stop kampanye tidak menghentikan pesan yang sedang pacing.**
+  `POST /batches/:id/clear` hanya mengosongkan antrean blast di memori gateway,
+  sehingga pesan dalam jeda aman (sampai 60 detik) tetap terkirim, dan pesan
+  kampanye berprioritas tinggi tidak tersentuh sama sekali. Setelah
+  `clearBatch`, dashboard kini membatalkan sisa pesan batch satu per satu
+  (`cancelBatchLeftovers()`), dan melaporkan pesan yang tidak bisa dihentikan.
+
+### Catatan
+
+- Start/Stop hanya muncul untuk baris yang status dan id pesannya terbaca dari
+  gateway, bukan dari tebakan lokal.
+- **Jeda kampanye belum menahan pesan yang sedang pacing.** Pemeriksaan ulang
+  sebelum kirim di wa-api hanya melihat jeda sesi, bukan jeda batch. Perbaikan
+  ini ada di sisi wa-api; dashboard tidak bisa menutupnya.
+
+---
+
 ## [Unreleased] — Inbox: sesi aktif, balasan, satu alur
 
 Penyempurnaan Inbox setelah dipakai: menyembunyikan sesi yang sudah dihapus,
