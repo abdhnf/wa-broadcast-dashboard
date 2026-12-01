@@ -27,7 +27,7 @@ import {
 /**
  * Akar aplikasi dashboard.
  *
- * Data CRM (grup, kontak, template, kampanye) dimuat sekali di sini lalu
+ * Data CRM (grup, kontak, template, broadcast) dimuat sekali di sini lalu
  * diteruskan ke halaman yang memakainya, supaya berpindah tab tidak memicu
  * muat ulang dan tiap halaman melihat data yang sama.
  */
@@ -126,9 +126,9 @@ export function StandaloneApp() {
   }, []);
 
   /**
-   * Simpan kampanye baru ke MySQL lalu sisipkan hasilnya ke state.
+   * Simpan broadcast baru ke MySQL lalu sisipkan hasilnya ke state.
    *
-   * Mengembalikan objek kampanye (termasuk id dari server) supaya Broadcast
+   * Mengembalikan objek broadcast (termasuk id dari server) supaya Broadcast
    * langsung bisa memilihnya dan membuka antreannya.
    */
   const handleCampaignCreate = useCallback(async (payload) => {
@@ -152,7 +152,7 @@ export function StandaloneApp() {
   }, []);
 
   /**
-   * Perbarui kampanye (status, statistik, atau antrean target).
+   * Perbarui broadcast (status, statistik, atau antrean target).
    * Hasil dari server dipakai untuk menggantikan entri lama di state.
    */
   const handleCampaignUpdate = useCallback(async (id, patchBody) => {
@@ -209,7 +209,7 @@ export function StandaloneApp() {
         }}
       >
         {currentTab === 'dashboard' && (
-          <DashboardPage onNavigate={setCurrentTab} />
+          <DashboardPage onNavigate={setCurrentTab} campaigns={campaigns} />
         )}
         {currentTab === 'contacts' && (
           <ContactsPage

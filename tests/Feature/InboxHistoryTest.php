@@ -3,17 +3,20 @@
 namespace Tests\Feature;
 
 use App\Http\Controllers\CrmController;
-use App\Models\WaInboundMessage;
+use App\Models\WaOtpChallenge;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request as HttpRequest;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Http;
 use Tests\TestCase;
 
 /**
- * Inbox dua arah: pesan masuk dari database sendiri, pesan keluar dari wa-api.
+ * Inbox dua arah, seluruhnya dibaca dari wa-api: pesan masuk dari arsip
+ * `/inbound`, pesan keluar dari `/messages`.
  *
- * Verifikasi API key di-stub (tidak memanggil curl) dan seluruh panggilan
- * wa-api dipalsukan, sehingga tes ini memeriksa penggabungan — bukan
+ * Verifikasi API key di-stub (tidak memanggil curl) dan wa-api dipalsukan
+ * dengan router kecil yang meniru penyaringan `/inbound` (sesi, nomor, jenis
+ * obrolan), sehingga tes ini memeriksa penyusunan percakapan — bukan
  * ketersediaan gateway.
  */
 class InboxHistoryTest extends TestCase
@@ -32,6 +35,7 @@ class InboxHistoryTest extends TestCase
 
         config([
             'app.timezone' => 'Asia/Jakarta',
+            'cache.default' => 'array',
             'services.wa_api.base' => 'http://wa-api.test/api/v1',
             'services.wa_api.history_enabled' => true,
             'services.wa_api.history_timeout' => 3,
@@ -50,51 +54,116 @@ class InboxHistoryTest extends TestCase
         });
     }
 
-    private function pesanMasuk(array $ganti = []): WaInboundMessage
+    /** Satu baris arsip `/inbound` wa-api. */
+    private function masuk(array $ganti = []): array
     {
-        return WaInboundMessage::create(array_merge([
-            'user_id' => self::USER,
-            'session_id' => self::SESI,
-            'wa_message_id' => 'wamid_'.uniqid(),
-            'from_phone' => self::NOMOR,
-            'from_jid' => self::NOMOR.'@s.whatsapp.net',
-            'push_name' => 'Budi',
-            'chat_type' => 'private',
+        return array_merge([
+            'id' => 'inb_'.uniqid(),
+            'sessionId' => self::SESI,
+            'userId' => self::USER,
+            'fromPhone' => self::NOMOR,
+            'pushName' => 'Budi',
+            'chatType' => 'private',
             'type' => 'text',
             'text' => 'Halo, masih buka?',
-            'received_at' => '2026-11-15 10:00:00',
-        ], $ganti));
+            'raw' => '{"payload":"mentah"}',
+            'receivedAt' => '2026-11-15T03:00:00.000Z', // 10:00 WIB
+        ], $ganti);
     }
 
-    private function fakeRiwayat(array $keluar = [], int $total = 1, int $status = 200): void
-    {
-        Http::fake([
-            '*/api/v1/messages/all*' => Http::response([
-                'messages' => $keluar,
-                'total' => $total,
-            ], $status),
-            '*/api/v1/messages/*' => Http::response([
-                'messages' => $keluar,
-                'total' => $total,
-            ], $status),
-            '*' => Http::response(['messages' => [], 'total' => 0]),
-        ]);
+    /**
+     * Palsukan wa-api.
+     *
+     * @param  array<int, array>  $masuk  arsip pesan masuk (urut terbaru dulu)
+     * @param  array<int, array>  $keluar  pesan keluar (urut terbaru dulu)
+     * @param  array<int, array>|null  $sesi  null = `/sessions` gagal
+     */
+    private function fakeWaApi(
+        array $masuk = [],
+        array $keluar = [],
+        ?array $sesi = null,
+        int $statusMasuk = 200,
+        int $statusKeluar = 200,
+    ): void {
+        Http::fake(function (HttpRequest $req) use ($masuk, $keluar, $sesi, $statusMasuk, $statusKeluar) {
+            $path = parse_url($req->url(), PHP_URL_PATH);
+            parse_str((string) parse_url($req->url(), PHP_URL_QUERY), $q);
+
+            if (str_ends_with($path, '/inbound/conversations')) {
+                if ($statusMasuk !== 200) {
+                    return Http::response(['error' => 'gagal'], $statusMasuk);
+                }
+                // Tiru wa-api: satu baris per sesi+nomor (pesan terbaru), hanya chat pribadi.
+                $per = [];
+                foreach ($masuk as $m) {
+                    if (($q['chatType'] ?? 'private') !== 'all' && $m['chatType'] !== ($q['chatType'] ?? 'private')) {
+                        continue;
+                    }
+                    $k = $m['sessionId'].'|'.$m['fromPhone'];
+                    if (! isset($per[$k])) {
+                        $per[$k] = ['sessionId' => $m['sessionId'], 'fromPhone' => $m['fromPhone'], 'pushName' => $m['pushName'],
+                            'lastText' => $m['text'] ?? null, 'lastAt' => $m['receivedAt'], 'total' => 0];
+                    }
+                    $per[$k]['total']++;
+                }
+
+                return Http::response(['conversations' => array_values($per)]);
+            }
+
+            if (str_ends_with($path, '/inbound')) {
+                if ($statusMasuk !== 200) {
+                    return Http::response(['error' => 'gagal'], $statusMasuk);
+                }
+                $baris = array_values(array_filter($masuk, fn (array $m) => (! isset($q['chatType']) || $m['chatType'] === $q['chatType'])
+                    && (! isset($q['sessionId']) || $m['sessionId'] === $q['sessionId'])
+                    && (! isset($q['fromPhone']) || $m['fromPhone'] === $q['fromPhone'])));
+                $limit = (int) ($q['limit'] ?? 50);
+                $page = (int) ($q['page'] ?? 1);
+
+                return Http::response([
+                    'messages' => array_slice($baris, ($page - 1) * $limit, $limit),
+                    'total' => count($baris),
+                ]);
+            }
+
+            if (str_ends_with($path, '/sessions')) {
+                return $sesi === null
+                    ? Http::response(['error' => 'gagal'], 500)
+                    : Http::response(['sessions' => $sesi]);
+            }
+
+            if (str_contains($path, '/messages/')) {
+                if ($statusKeluar !== 200) {
+                    return Http::response(['error' => 'gagal'], $statusKeluar);
+                }
+                $baris = $keluar;
+                if (isset($q['phones'])) {
+                    $baris = array_values(array_filter($baris, fn (array $m) => $m['to'] === $q['phones']));
+                }
+
+                return Http::response(['messages' => $baris, 'total' => count($baris)]);
+            }
+
+            return Http::response([], 404);
+        });
     }
 
-    public function test_percakapan_menggabungkan_masuk_dan_keluar_urut_waktu(): void
+    private function keluar(array $ganti = []): array
     {
-        $this->pesanMasuk(['received_at' => '2026-11-15 10:00:00']);
-
-        // 03:30 UTC = 10:30 WIB, jadi harus muncul SETELAH pesan masuk 10:00.
-        $this->fakeRiwayat([[
-            'id' => 'msg_1',
+        return array_merge([
+            'id' => 'msg_'.uniqid(),
             'sessionId' => self::SESI,
             'to' => self::NOMOR,
             'mode' => 'text',
             'text' => 'Masih kak, silakan',
             'status' => 'delivered',
-            'timestamp' => '2026-11-15T03:30:00.000Z',
-        ]]);
+            'timestamp' => '2026-11-15T03:30:00.000Z', // 10:30 WIB
+        ], $ganti);
+    }
+
+    public function test_percakapan_menggabungkan_masuk_dan_keluar_urut_waktu(): void
+    {
+        $this->fakeWaApi([$this->masuk()], [$this->keluar()]);
 
         $res = $this->getJson(
             '/api/crm/inbox/conversation?sessionId='.self::SESI.'&phone='.self::NOMOR,
@@ -105,27 +174,74 @@ class InboxHistoryTest extends TestCase
         $res->assertJsonPath('degraded', false);
         $res->assertJsonCount(2, 'messages');
         $res->assertJsonPath('messages.0.direction', 'in');
+        $res->assertJsonPath('messages.0.at', '2026-11-15T10:00:00+07:00');
         $res->assertJsonPath('messages.1.direction', 'out');
         $res->assertJsonPath('messages.1.status', 'delivered');
         $res->assertJsonPath('messages.1.at', '2026-11-15T10:30:00+07:00');
+        $this->assertArrayNotHasKey('raw', $res->json('messages.0'));
+    }
+
+    public function test_pesan_grup_tidak_bercampur_ke_percakapan_pribadi(): void
+    {
+        // Pengirim yang sama menulis di grup: arsip wa-api mencatat fromPhone
+        // pengirimnya, jadi tanpa saringan chatType pesan ini ikut masuk.
+        $this->fakeWaApi([
+            $this->masuk(['text' => 'pesan di grup', 'chatType' => 'group', 'receivedAt' => '2026-11-15T04:00:00Z']),
+            $this->masuk(['text' => 'pesan pribadi']),
+        ]);
+
+        $utas = $this->getJson(
+            '/api/crm/inbox/conversation?sessionId='.self::SESI.'&phone='.self::NOMOR,
+            ['X-API-Key' => 'kunci-sah'],
+        );
+        $utas->assertOk();
+        $this->assertSame(['pesan pribadi'], array_column($utas->json('messages'), 'text'));
+
+        $daftar = $this->getJson('/api/crm/inbox', ['X-API-Key' => 'kunci-sah']);
+        $daftar->assertOk();
+        $daftar->assertJsonPath('conversations.0.lastText', 'pesan pribadi');
+        $daftar->assertJsonPath('conversations.0.inboundCount', 1);
+    }
+
+    public function test_token_otp_disamarkan_sebelum_sampai_ke_browser(): void
+    {
+        // Arsip wa-api menyimpan teks apa adanya, termasuk token yang masih
+        // berlaku. Bentuk telanjang seluruh huruf hanya dikenali lewat database.
+        WaOtpChallenge::create([
+            'user_id' => self::USER,
+            'token_hash' => hash('sha256', 'GRQQCYTU'),
+            'phone' => self::NOMOR,
+            'purpose' => 'login',
+            'status' => 'verified',
+            'expires_at' => now()->addMinutes(5),
+            'failed_attempts' => 0,
+        ]);
+
+        $this->fakeWaApi([
+            $this->masuk(['text' => 'GRQQCYTU', 'receivedAt' => '2026-11-15T04:00:00Z']),
+            $this->masuk(['text' => 'OTP 8B2XQ7KM']),
+        ]);
+
+        $utas = $this->getJson(
+            '/api/crm/inbox/conversation?sessionId='.self::SESI.'&phone='.self::NOMOR,
+            ['X-API-Key' => 'kunci-sah'],
+        );
+        $utas->assertOk();
+        $this->assertSame(['OTP ****', '****'], array_column($utas->json('messages'), 'text'));
+
+        $daftar = $this->getJson('/api/crm/inbox', ['X-API-Key' => 'kunci-sah']);
+        $daftar->assertJsonPath('conversations.0.lastText', '****');
     }
 
     public function test_pesan_keluar_tidak_membawa_media_base64_ke_browser(): void
     {
-        $this->pesanMasuk();
-
-        $this->fakeRiwayat([[
-            'id' => 'msg_media',
-            'sessionId' => self::SESI,
-            'to' => self::NOMOR,
+        $this->fakeWaApi([], [$this->keluar([
             'mode' => 'media',
             'mediaType' => 'image',
-            'mediaBase64' => str_repeat('A', 1000),
-            'mediaUrl' => 'https://contoh.test/p.jpg',
-            'caption' => 'Bukti',
-            'status' => 'sent',
-            'timestamp' => '2026-11-15T03:40:00.000Z',
-        ]]);
+            'mediaBase64' => str_repeat('A', 5000),
+            'caption' => 'Brosur',
+            'text' => null,
+        ])]);
 
         $res = $this->getJson(
             '/api/crm/inbox/conversation?sessionId='.self::SESI.'&phone='.self::NOMOR,
@@ -133,19 +249,13 @@ class InboxHistoryTest extends TestCase
         );
 
         $res->assertOk();
-        $keluar = collect($res->json('messages'))->firstWhere('direction', 'out');
-        $this->assertArrayNotHasKey('mediaBase64', $keluar);
-        $this->assertSame('image', $keluar['type']);
-        $this->assertSame('https://contoh.test/p.jpg', $keluar['mediaUrl']);
+        $this->assertStringNotContainsString('AAAAAAAAAA', $res->getContent());
+        $res->assertJsonPath('messages.0.type', 'image');
     }
 
-    public function test_gateway_gagal_pesan_masuk_tetap_tampil_dengan_penanda_degraded(): void
+    public function test_pesan_keluar_gagal_dibaca_pesan_masuk_tetap_tampil_dengan_penanda_degraded(): void
     {
-        $this->pesanMasuk();
-
-        Http::fake([
-            '*' => Http::response(['error' => 'gagal'], 500),
-        ]);
+        $this->fakeWaApi([$this->masuk()], [], null, 200, 500);
 
         $res = $this->getJson(
             '/api/crm/inbox/conversation?sessionId='.self::SESI.'&phone='.self::NOMOR,
@@ -158,6 +268,17 @@ class InboxHistoryTest extends TestCase
         $res->assertJsonPath('messages.0.direction', 'in');
     }
 
+    public function test_arsip_masuk_tidak_terbaca_dijawab_502(): void
+    {
+        $this->fakeWaApi([], [], null, 503);
+
+        $this->getJson('/api/crm/inbox', ['X-API-Key' => 'kunci-sah'])->assertStatus(502);
+        $this->getJson(
+            '/api/crm/inbox/conversation?sessionId='.self::SESI.'&phone='.self::NOMOR,
+            ['X-API-Key' => 'kunci-sah'],
+        )->assertStatus(502);
+    }
+
     public function test_kunci_tidak_sah_ditolak(): void
     {
         $this->getJson('/api/crm/inbox')->assertStatus(401);
@@ -165,29 +286,20 @@ class InboxHistoryTest extends TestCase
 
     public function test_daftar_memuat_percakapan_yang_hanya_punya_pesan_keluar(): void
     {
-        $this->pesanMasuk(['from_phone' => self::NOMOR]);
-
-        $this->fakeRiwayat([
-            [
-                'id' => 'msg_a',
-                'sessionId' => self::SESI,
-                'to' => self::NOMOR,
-                'mode' => 'text',
-                'text' => 'Balasan terbaru',
-                'status' => 'read',
-                'timestamp' => '2026-11-15T05:00:00.000Z',
-            ],
-            [
-                'id' => 'msg_b',
-                'sessionId' => self::SESI,
+        $this->fakeWaApi([$this->masuk()], [
+            $this->keluar([
                 'to' => '628999888777',
-                'mode' => 'text',
                 'text' => 'Blast saja',
                 'status' => 'sent',
                 'batchId' => 'batch-9',
                 'timestamp' => '2026-11-15T06:00:00.000Z',
-            ],
-        ], 2);
+            ]),
+            $this->keluar([
+                'text' => 'Balasan terbaru',
+                'status' => 'read',
+                'timestamp' => '2026-11-15T05:00:00.000Z',
+            ]),
+        ]);
 
         $res = $this->getJson('/api/crm/inbox?limit=50', ['X-API-Key' => 'kunci-sah']);
 
@@ -195,20 +307,45 @@ class InboxHistoryTest extends TestCase
         $res->assertJsonPath('outboundAvailable', true);
         $res->assertJsonCount(2, 'conversations');
 
-        $nomor = collect($res->json('conversations'))->pluck('phone')->all();
-        $this->assertContains('628999888777', $nomor, 'nomor hanya-blast ikut muncul');
-
         // Yang paling baru (06:00 UTC = 13:00 WIB) harus di urutan pertama.
         $res->assertJsonPath('conversations.0.phone', '628999888777');
         $res->assertJsonPath('conversations.0.lastDirection', 'out');
         $res->assertJsonPath('conversations.0.batchId', 'batch-9');
+        $res->assertJsonPath('conversations.0.inboundCount', 0);
+
+        // Nomor yang punya pesan masuk: pesan keluar lebih baru menjadi baris
+        // terakhir, tetapi nama dan jumlah pesan masuk tetap dari arsip.
+        $res->assertJsonPath('conversations.1.phone', self::NOMOR);
+        $res->assertJsonPath('conversations.1.lastText', 'Balasan terbaru');
+        $res->assertJsonPath('conversations.1.name', 'Budi');
+        $res->assertJsonPath('conversations.1.inboundCount', 1);
     }
 
-    public function test_daftar_tetap_tampil_saat_gateway_mati(): void
+    public function test_daftar_memuat_percakapan_lama_di_luar_jendela_arsip(): void
     {
-        $this->pesanMasuk();
+        // 200 pesan terbaru dari satu nomor memenuhi jendela arsip (1 halaman);
+        // nomor lain yang lebih lama hanya terlihat lewat /inbound/conversations.
+        $masuk = [];
+        for ($i = 0; $i < 200; $i++) {
+            $masuk[] = $this->masuk(['text' => "ramai $i", 'receivedAt' => '2026-11-15T05:00:00Z']);
+        }
+        $masuk[] = $this->masuk(['fromPhone' => '628777666555', 'pushName' => 'Sari', 'text' => 'pesan lama', 'receivedAt' => '2026-11-01T01:00:00Z']);
+        $masuk[] = $this->masuk(['fromPhone' => '628444', 'chatType' => 'group', 'text' => 'di grup', 'receivedAt' => '2026-10-01T01:00:00Z']);
+        $this->fakeWaApi($masuk, [], [['id' => self::SESI, 'name' => 'CS', 'status' => 'connected']]);
 
-        Http::fake(['*' => Http::response([], 503)]);
+        $res = $this->getJson('/api/crm/inbox?limit=50', ['X-API-Key' => 'kunci-sah']);
+
+        $res->assertOk();
+        $res->assertJsonCount(2, 'conversations');
+        $res->assertJsonPath('conversations.0.inboundCount', 200);
+        $res->assertJsonPath('conversations.1.phone', '628777666555');
+        $res->assertJsonPath('conversations.1.lastText', 'pesan lama');
+        $res->assertJsonPath('conversations.1.name', 'Sari');
+    }
+
+    public function test_daftar_tetap_tampil_saat_riwayat_keluar_gagal(): void
+    {
+        $this->fakeWaApi([$this->masuk()], [], null, 200, 503);
 
         $res = $this->getJson('/api/crm/inbox', ['X-API-Key' => 'kunci-sah']);
 
@@ -218,35 +355,13 @@ class InboxHistoryTest extends TestCase
         $res->assertJsonPath('conversations.0.lastDirection', 'in');
     }
 
-    private function fakeSesi(array $sesi): void
-    {
-        Http::fake([
-            '*/api/v1/sessions*' => Http::response(['sessions' => $sesi]),
-            '*' => Http::response(['messages' => [], 'total' => 0]),
-        ]);
-    }
-
     public function test_sesi_yang_sudah_dihapus_tidak_muncul_di_daftar(): void
     {
-        $this->pesanMasuk(['session_id' => self::SESI]);
-
-        Http::fake([
-            '*/api/v1/sessions*' => Http::response(['sessions' => [
-                ['id' => self::SESI, 'name' => 'Nomor Bisnis', 'phone' => '628111', 'status' => 'connected'],
-            ]]),
-            '*/api/v1/messages/all*' => Http::response(['messages' => [
-                [
-                    'id' => 'msg_lama',
-                    'sessionId' => 'sess_sudah_dihapus',
-                    'to' => '628999000111',
-                    'mode' => 'text',
-                    'text' => 'Pesan dari sesi lama',
-                    'status' => 'sent',
-                    'timestamp' => '2026-11-15T06:00:00.000Z',
-                ],
-            ], 'total' => 1]),
-            '*' => Http::response(['messages' => [], 'total' => 0]),
-        ]);
+        $this->fakeWaApi(
+            [$this->masuk(), $this->masuk(['sessionId' => 'sess_sudah_dihapus', 'fromPhone' => '628999000111'])],
+            [],
+            [['id' => self::SESI, 'name' => 'Nomor Bisnis', 'phone' => '628111', 'status' => 'connected']],
+        );
 
         $res = $this->getJson('/api/crm/inbox', ['X-API-Key' => 'kunci-sah']);
 
@@ -261,11 +376,11 @@ class InboxHistoryTest extends TestCase
 
     public function test_percakapan_dari_sesi_yang_sudah_dihapus_ditolak(): void
     {
-        $this->pesanMasuk(['session_id' => 'sess_sudah_dihapus']);
-
-        $this->fakeSesi([
-            ['id' => self::SESI, 'name' => 'Nomor Bisnis', 'phone' => '628111', 'status' => 'connected'],
-        ]);
+        $this->fakeWaApi(
+            [$this->masuk(['sessionId' => 'sess_sudah_dihapus'])],
+            [],
+            [['id' => self::SESI, 'name' => 'Nomor Bisnis', 'phone' => '628111', 'status' => 'connected']],
+        );
 
         $res = $this->getJson(
             '/api/crm/inbox/conversation?sessionId=sess_sudah_dihapus&phone='.self::NOMOR,
@@ -278,9 +393,7 @@ class InboxHistoryTest extends TestCase
 
     public function test_pilihan_sesi_membawa_nama_dan_status(): void
     {
-        $this->pesanMasuk();
-
-        $this->fakeSesi([
+        $this->fakeWaApi([$this->masuk()], [], [
             ['id' => 'sess-b', 'name' => 'Nomor Bisnis', 'phone' => '628111', 'status' => 'connected'],
             ['id' => 'sess-a', 'name' => 'Cadangan', 'phone' => '628222', 'status' => 'disconnected'],
         ]);
@@ -298,9 +411,7 @@ class InboxHistoryTest extends TestCase
     public function test_riwayat_keluar_bisa_dimatikan_lewat_konfigurasi(): void
     {
         config(['services.wa_api.history_enabled' => false]);
-        $this->pesanMasuk();
-
-        Http::fake(['*' => Http::response([], 500)]);
+        $this->fakeWaApi([$this->masuk()], [], null, 200, 500);
 
         $res = $this->getJson(
             '/api/crm/inbox/conversation?sessionId='.self::SESI.'&phone='.self::NOMOR,

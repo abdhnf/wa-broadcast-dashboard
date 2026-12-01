@@ -291,27 +291,18 @@ class ReverseOtpTest extends TestCase
         );
     }
 
-    // ---------- Redaksi token saat disimpan ----------
+    // ---------- Redaksi token ----------
 
-    public function test_token_tidak_tersimpan_mentah_di_inbox(): void
+    public function test_pesan_masuk_tidak_lagi_disalin_ke_database(): void
     {
+        // Inbox membaca arsip `/inbound` wa-api langsung. Salinan lokal hanya
+        // menjadi sumber kebenaran kedua — dan tempat token OTP bisa tertinggal.
         $hasil = ReverseOtp::buat(self::USER, self::PHONE);
-        $token = $hasil['token'];
 
-        $this->webhookKirimPesan(['text' => 'OTP '.$token], 'del-redaksi')->assertStatus(200);
+        $this->webhookKirimPesan(['text' => 'OTP '.$hasil['token']], 'del-redaksi')->assertStatus(200);
 
-        $pesan = WaInboundMessage::where('wa_message_id', 'wamid_del-redaksi')->first();
-        $this->assertNotNull($pesan);
-
-        $this->assertStringNotContainsString(
-            $token,
-            (string) $pesan->text,
-            'token mentah tidak boleh tersimpan di inbox: tabel ini tidak pernah dibersihkan',
-        );
-        $this->assertSame('OTP ****', $pesan->text, 'bentuk pesan tetap terbaca sebagai pesan OTP');
-
-        // `raw` juga tidak boleh menyimpan salinan mentahnya.
-        $this->assertStringNotContainsString($token, json_encode($pesan->raw));
+        $this->assertSame('verified', $hasil['challenge']->fresh()->status, 'OTP tetap diverifikasi lewat webhook');
+        $this->assertSame(0, WaInboundMessage::count(), 'pesan masuk tidak disalin ke wa_inbound_messages');
     }
 
     public function test_token_tidak_tersimpan_mentah_di_log_webhook(): void
@@ -412,9 +403,6 @@ class ReverseOtpTest extends TestCase
 
         $this->assertSame('verified', $challenge->fresh()->status);
 
-        $pesan = WaInboundMessage::where('wa_message_id', 'wamid_del-huruf')->first();
-        $this->assertSame('****', $pesan->text, 'token tanpa label yang terbukti cocok tetap disamarkan');
-
         $payload = DB::table('wa_webhook_events')->where('delivery_id', 'del-huruf')->value('payload');
         $this->assertStringNotContainsString($token, (string) $payload);
     }
@@ -434,7 +422,7 @@ class ReverseOtpTest extends TestCase
 
         $this->assertSame('pending', $hasil['challenge']->fresh()->status);
 
-        $pesan = WaInboundMessage::where('wa_message_id', 'wamid_del-nomor-salah')->first();
-        $this->assertStringNotContainsString($hasil['token'], (string) $pesan->text);
+        $payload = DB::table('wa_webhook_events')->where('delivery_id', 'del-nomor-salah')->value('payload');
+        $this->assertStringNotContainsString($hasil['token'], (string) $payload);
     }
 }

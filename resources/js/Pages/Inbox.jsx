@@ -30,15 +30,18 @@ import doodleBg from '../assets/wa-chat-doodle.png';
 /**
  * Inbox: percakapan dua arah, satu alur seperti aplikasi chat.
  *
- * Pesan masuk dibaca dari database dashboard sendiri (teksnya sudah disamarkan
- * dari token OTP). Pesan keluar dibaca wa-api saat percakapan dibuka, karena
- * saat dikirim browser memanggil wa-api langsung dan dashboard tidak pernah
- * melihat isinya.
+ * Kedua arah dibaca dari wa-api lewat server dashboard: pesan masuk dari arsip
+ * `/inbound` (obrolan pribadi saja; token OTP disamarkan di server), pesan
+ * keluar dari `/messages`. Dashboard tidak menyimpan salinan pesan.
  *
- * Balasan dikirim dari sini lewat jalur yang sama dengan Playground
- * (`POST /messages/send`), lalu riwayat dimuat ulang supaya status yang tampil
- * adalah status asli dari gateway — bukan tebakan lokal.
+ * Balasan dikirim lewat `POST /messages/send` dengan prioritas tinggi, lalu
+ * riwayat dimuat ulang supaya status yang tampil adalah status asli dari
+ * gateway — bukan tebakan lokal. Daftar dan utas diperbarui otomatis tiap
+ * `INTERVAL_SEGARKAN_MS` selama tab terlihat.
  */
+
+/** Jeda pembaruan otomatis daftar & utas Inbox saat tab terlihat. */
+const INTERVAL_SEGARKAN_MS = 20000;
 
 const GAGAL = ['failed', 'invalid_number', 'not_registered'];
 
@@ -134,7 +137,7 @@ function inisial(nama) {
 /**
  * Lampiran pesan: gambar, dokumen, audio, video, atau lokasi.
  *
- * Pesan masuk tidak menyimpan berkasnya (webhook hanya mengirim teks dan
+ * Arsip pesan masuk wa-api tidak menyimpan berkasnya (hanya teks dan
  * metadata), jadi yang tampil untuk pesan masuk adalah kartu keterangan.
  */
 function Lampiran({ pesan: m }) {
@@ -231,7 +234,7 @@ function Gelembung({ pesan: m }) {
         <div className="mt-0.5 flex items-center justify-end gap-1 text-[10px] text-[#667781] dark:text-[#8696a0]">
           {m.batchId && (
             <span className="mr-auto rounded bg-black/5 px-1 py-0.5 text-[9px] font-medium uppercase tracking-wide dark:bg-white/10">
-              Kampanye
+              Broadcast
             </span>
           )}
           <span>{jam(m.at)}</span>
@@ -336,6 +339,53 @@ export function InboxPage() {
     }
   }, []);
 
+  // ---------- Pembaruan otomatis ----------
+  //
+  // Pesan masuk tidak didorong ke browser, jadi daftar dan utas yang terbuka
+  // dimuat ulang berkala — hanya saat tab terlihat, supaya tab latar belakang
+  // tidak ikut menghabiskan batas permintaan wa-api yang dibagi satu IP.
+  const aktifRef = useRef(null);
+  aktifRef.current = aktif;
+  const mengirimRef = useRef(false);
+  mengirimRef.current = mengirim;
+
+  const segarkanUtas = useCallback(async (percakapan) => {
+    try {
+      const data = await fetchConversation({
+        sessionId: percakapan.sessionId,
+        phone: percakapan.phone,
+      });
+      // Utas sudah berganti selama permintaan berjalan: hasilnya basi.
+      const sekarang = aktifRef.current;
+      if (!sekarang || sekarang.sessionId !== percakapan.sessionId || sekarang.phone !== percakapan.phone) {
+        return;
+      }
+      // Hanya ganti bila isinya berubah: setiap penggantian menggulir ke
+      // bawah, dan operator yang sedang membaca pesan lama tidak boleh
+      // ditarik paksa setiap 20 detik.
+      const tanda = (daftar) => daftar.map((m) => `${m.id}:${m.status ?? ''}`).join('|');
+      setPesan((lama) => (tanda(lama) === tanda(data.messages) ? lama : data.messages));
+      setDegraded(data.degraded);
+      setTerpotong(data.truncated);
+    } catch {
+      // Pembaruan latar belakang: kegagalan sesaat tidak perlu ditampilkan.
+    }
+  }, []);
+
+  useEffect(() => {
+    const segarkan = () => {
+      if (document.visibilityState !== 'visible') return;
+      void muat(undefined, { senyap: true });
+      if (aktifRef.current && !mengirimRef.current) void segarkanUtas(aktifRef.current);
+    };
+    const timer = setInterval(segarkan, INTERVAL_SEGARKAN_MS);
+    document.addEventListener('visibilitychange', segarkan);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', segarkan);
+    };
+  }, [muat, segarkanUtas]);
+
   // Selalu mendarat di pesan terbaru, seperti aplikasi chat.
   useEffect(() => {
     const area = areaPesanRef.current;
@@ -397,7 +447,15 @@ export function InboxPage() {
     setPeringatanKirim('');
 
     try {
-      const terkirim = await sendText({ sessionId: aktif.sessionId, to: aktif.phone, text: teks });
+      // `high`: balasan operator masuk antrean prioritas wa-api, bukan antrean
+      // blast. Tanpa ini balasan menunggu di belakang blast yang sedang
+      // berjalan dan ikut tertahan saat broadcast dijeda.
+      const terkirim = await sendText({
+        sessionId: aktif.sessionId,
+        to: aktif.phone,
+        text: teks,
+        priority: 'high',
+      });
       setBalasan('');
 
       // Gelembung sementara supaya pesan langsung terlihat, bukan menunggu
@@ -586,7 +644,7 @@ export function InboxPage() {
 
                             {c.batchId && (
                               <span className="mt-1 inline-block rounded bg-brand-wash px-1.5 py-0.5 text-[10px] font-medium text-brand-deep">
-                                Kampanye
+                                Broadcast
                               </span>
                             )}
                           </span>

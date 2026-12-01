@@ -4,20 +4,16 @@ import { Button } from './ui/Button';
 import { uploadMediaFile } from '../lib/api';
 
 /**
- * Unggah berkas media ke storage `wa-api`, lalu simpan URL hasilnya.
+ * Kolom unggah media.
  *
- * Berkas TIDAK disimpan di storage Laravel. Dashboard hanya menitipkan berkas
- * ke `wa-api` (`POST /api/v1/media/upload`) yang mengembalikan URL publik ber-TTL
- * (`/api/v1/media/<id>`), lalu URL itu yang dikirim balik ke `wa-api` saat
- * `/messages/send-media`. Jadi satu storage saja yang dipakai dan berkas tidak
- * pernah menggantung di sisi dashboard.
- *
- * Jalur cadangan Laravel `/upload-media` sudah dihapus: route-nya tidak pernah
- * didaftarkan di `routes/web.php`, sehingga setiap kali `wa-api` balas 404,
- * pengguna hanya melihat galat "Gagal mengunggah" tanpa sebab yang jelas.
+ * Tujuan penyimpanan ditentukan pemanggil lewat `uploader`:
+ *   - Templates memakai `uploadTemplateMedia` (storage dashboard, permanen),
+ *     karena URL-nya disimpan dan dipakai blast berhari-hari kemudian.
+ *   - Playground memakai bawaan `uploadMediaFile` (wa-api `/media/upload`,
+ *     dihapus otomatis setelah 6 jam), cukup untuk sekali kirim.
  */
 
-/** Batas ukuran mengikuti body limit `wa-api` (50 MB) dengan margin aman. */
+/** Batas ukuran = batas media WhatsApp; sama dengan batas server dashboard. */
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
 
 function formatSize(bytes) {
@@ -26,7 +22,16 @@ function formatSize(bytes) {
   return `${bytes} B`;
 }
 
-export function MediaUploadField({ mediaUrl, onMediaChange, mediaType = 'image', onMediaTypeChange, fileName: externalFileName, onFileNameChange }) {
+export function MediaUploadField({
+  mediaUrl,
+  onMediaChange,
+  mediaType = 'image',
+  onMediaTypeChange,
+  fileName: externalFileName,
+  onFileNameChange,
+  uploader = uploadMediaFile,
+  storageNote = 'Berkas disimpan sementara di wa-api dan otomatis dihapus setelah 6 jam.',
+}) {
   const fileInputRef = useRef(null);
   const [isUploading, setIsUploading] = useState(false);
   const [localFileName, setLocalFileName] = useState('');
@@ -67,14 +72,14 @@ export function MediaUploadField({ mediaUrl, onMediaChange, mediaType = 'image',
     detectAndApplyType(file);
 
     try {
-      const result = await uploadMediaFile(file);
+      const result = await uploader(file);
       if (!result?.url) throw new Error('Server tidak mengembalikan URL berkas.');
       onMediaChange(result.url);
       if (result.fileName) {
         updateFileName(result.fileName);
       }
     } catch (err) {
-      setError(err?.message || 'Gagal mengunggah berkas ke wa-api.');
+      setError(err?.message || 'Gagal mengunggah berkas.');
       onMediaChange('');
       updateFileName('');
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -150,7 +155,7 @@ export function MediaUploadField({ mediaUrl, onMediaChange, mediaType = 'image',
       )}
 
       <p className="text-[10px] text-slate-400 dark:text-zinc-500">
-        Berkas disimpan di storage wa-api dan otomatis dibersihkan setelah 6 jam.
+        {storageNote}
       </p>
     </div>
   );

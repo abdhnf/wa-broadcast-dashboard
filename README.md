@@ -2,7 +2,7 @@
 
 Modern, responsive WhatsApp Broadcast & Campaign Management Dashboard built with **Laravel 13**, **Inertia.js v3**, **React 19**, and **Tailwind CSS v4**.
 
-Aplikasi ini didesain khusus sebagai UI/UX layer untuk mengelola kampanye blast WhatsApp terintegrasi langsung dengan gateway [wa-api](https://github.com/abdhnf/wa-api). Dilengkapi sistem CRM kontak & segmen, manajemen template pesan, visualisasi antrean terpadu, penyesuaian parameter anti-ban dinamis, dan fitur **Retry Antrean Gagal**.
+Aplikasi ini didesain khusus sebagai UI/UX layer untuk mengelola broadcast WhatsApp terintegrasi langsung dengan gateway [wa-api](https://github.com/abdhnf/wa-api). Dilengkapi sistem CRM kontak & segmen, manajemen template pesan, visualisasi antrean terpadu, penyesuaian parameter anti-ban dinamis, dan fitur **Retry Antrean Gagal**.
 
 ---
 
@@ -90,9 +90,11 @@ WA_API_BASE=http://127.0.0.1:3100/api/v1
 VITE_WA_API_BASE="http://IP_SERVER:3100/api/v1"
 ```
 
-#### 4. Jalankan Migrasi Database
+#### 4. Jalankan Migrasi Database & Tautan Storage
 ```bash
 php artisan migrate --force
+# Wajib: media template disajikan dari public/storage dan diunduh wa-api dari APP_URL.
+php artisan storage:link
 ```
 
 #### 5. Jalankan Web Server
@@ -163,9 +165,10 @@ sudo systemctl enable --now wa-blast.service
   chown -R www:www /www/wwwroot/wa-blast-dashboard/storage /www/wwwroot/wa-blast-dashboard/bootstrap/cache
   chmod -R 775 /www/wwwroot/wa-blast-dashboard/storage /www/wwwroot/wa-blast-dashboard/bootstrap/cache
   ```
-- Eksekusi migrasi database:
+- Eksekusi migrasi database dan buat tautan storage (wajib untuk media template):
   ```bash
   php artisan migrate --force
+  php artisan storage:link
   ```
 
 ---
@@ -187,7 +190,7 @@ services:
       - APP_ENV=production
       - APP_DEBUG=false
     entrypoint: >
-      sh -c "php artisan migrate --force && frankenphp run --config /etc/caddy/Caddyfile"
+      sh -c "php artisan migrate --force && php artisan storage:link --force && frankenphp run --config /etc/caddy/Caddyfile"
 ```
 Jalankan dengan perintah:
 ```bash
@@ -205,13 +208,13 @@ Dashboard ini memerlukan sinkronisasi langsung dengan endpoint API gateway [wa-a
 | `WA_API_BASE` | URL internal gateway yang dihubungi oleh backend Laravel | `http://127.0.0.1:3100/api/v1` |
 | `VITE_WA_API_BASE` | URL publik gateway yang dihubungi langsung dari browser pengguna | `http://192.168.1.50:3100/api/v1` |
 | `WA_WEBHOOK_SECRET` | Secret untuk memverifikasi tanda tangan webhook dari wa-api | `whsec_...` |
-| `APP_URL` | Domain atau URL akses aplikasi dashboard blast | `http://192.168.1.50:8085` |
+| `APP_URL` | Domain atau URL akses aplikasi dashboard blast. **Harus bisa dijangkau server wa-api**: URL media template dibentuk dari nilai ini dan diunduh wa-api saat mengirim | `http://192.168.1.50:8085` |
 
 > ⚠️ **Catatan Penting Vite:** Nilai `VITE_WA_API_BASE` ditanam ke dalam file Javascript statis pada saat proses kompilasi (`npm run build`). Jika URL gateway berubah, selalu jalankan ulang `npm run build`.
 
 ### Menerima Pesan Masuk (Webhook)
 
-Dashboard menerima pesan masuk dari wa-api lewat `POST /api/wa/webhook`. Rute ini
+Dashboard menerima event dari wa-api lewat `POST /api/wa/webhook`. Rute ini
 tidak memakai API key — pemanggilnya server wa-api — dan autentikasinya tanda
 tangan HMAC-SHA256.
 
@@ -229,10 +232,13 @@ Langkah menghubungkan:
 2. Salin nilai `secret` dari respons ke `WA_WEBHOOK_SECRET` di `.env` dashboard.
    Nilai itu **hanya ditampilkan sekali**; pembacaan berikutnya disamarkan.
 
-3. Jalankan `php artisan migrate --force`, lalu buka menu **Inbox**.
+3. Jalankan `php artisan migrate --force`.
 
-Pesan yang masuk disimpan di `wa_inbound_messages`; setiap kiriman webhook
-dicatat di `wa_webhook_events` sehingga kegagalan bisa ditelusuri. Kiriman ulang
+Webhook dipakai untuk dua hal: **verifikasi Reverse OTP** (`message.received`)
+dan **statistik broadcast** (`message.status`). Isi Inbox TIDAK bergantung pada
+webhook — Inbox membaca arsip `/inbound` wa-api langsung, dan pesan masuk tidak
+disalin ke database dashboard. Setiap kiriman webhook dicatat di
+`wa_webhook_events` sehingga kegagalan bisa ditelusuri. Kiriman ulang
 dengan `deliveryId` yang sama diabaikan (idempoten).
 
 > Bila `WA_WEBHOOK_SECRET` kosong, endpoint menolak semua kiriman dengan 503.
@@ -251,8 +257,22 @@ Dashboard menggunakan sistem autentikasi aman tanpa pendaftaran publik terbuka:
 ## 3. Fitur Utama
 
 - 🔄 **Monitoring Antrean Terpadu (Unified Queue)**:
-  - Menyatukan data antrean lokal kampanye (MariaDB) dan status live pesan dari gateway (Fastify) ke dalam 1 tabel progres real-time.
-  - Bebas dari glitch visual, isolasi antrean per kampanye yang dipilih.
+  - Menyatukan data antrean lokal broadcast (MariaDB) dan status live pesan dari gateway (Fastify) ke dalam 1 tabel progres real-time.
+  - Status seluruh penerima dibaca dengan satu permintaan `GET /batches/:id/summary`
+    tiap 5 detik (statistik dan status selesai benar untuk broadcast berapa pun
+    penerimanya); detail baris halaman tabel memakai `GET /messages/all?fields=lite`.
+  - Jeda/Lanjutkan/Stop per broadcast (`/batches/:id/*`) dan Start/Stop per nomor.
+    Jeda level sesi hanya bisa dilanjutkan dari dashboard bila dipasang operator
+    (`pauseSource: manual`); jeda dari guard anti-ban dibiarkan.
+  - Centang **"Semua penerima sudah setuju menerima pesan dari kami"** per
+    broadcast diteruskan ke wa-api (`optIn` pada send-bulk). Tanpa centang,
+    preset Broadcast membatasi penerima baru lebih ketat (80/hari); sisanya tetap antre.
+  - Tabel menampilkan hitung mundur jeda per pesan (`pacingSince` + `jitterDelayMs`,
+    dihitung dengan jam server dari `serverNow`). Polling: 2,5 detik selama ada
+    pesan yang jeda/dikirim, 5 detik normal, 15 detik saat dijeda, dan berhenti
+    saat broadcast selesai (pakai tombol Refresh Status).
+  - Pesan broadcast selalu masuk antrean normal wa-api (tidak ada pilihan
+    prioritas), supaya tidak melewati guard anti-ban.
 
 - 🔁 **Fitur Retry Antrean Gagal (Selective Retry)**:
   - **Retry Per Kontak**: Mengulang pengiriman nomor gagal langsung dari tabel antrean cukup dengan 1 klik.
@@ -260,11 +280,21 @@ Dashboard menggunakan sistem autentikasi aman tanpa pendaftaran publik terbuka:
   - **Penjelasan Error Transparan**: Menampilkan alasan pasti kegagalan nomor (misal: *Reply ratio cooldown 24h*, *Nomor tidak terdaftar*, atau *Koneksi socket terputus*).
 
 - 🎛️ **Kompatibel Penuh dengan Preset Anti-Ban Engine**:
-  - Bekerja harmonis dengan proteksi 8 layer gateway `wa-api`:
-    - **Strict Mode** (Delay 3–8s, max 5/min, Reply Ratio 10%).
-    - **Balanced Mode** (Delay 1.5–5s, max 8/min, Reply Ratio 10%).
-    - **Broadcast Mode** (Delay 2–5s, max 10/min, Reply Ratio nonaktif khusus pesan pengumuman).
-  - Tombol Reset Cooldown untuk membuka isolasi kontak yang tertahan.
+  - Preset diatur di wa-api; dashboard hanya memilihnya. Nilai saat ini (wa-api 50c1e13):
+    - **Strict**: jeda 20-60 detik, 200 pesan & 20 penerima baru per hari, kirim 08.00-20.00.
+    - **Balanced**: jeda 10-30 detik, 600 pesan & 80 penerima baru per hari, kirim 07.00-21.00.
+    - **Broadcast**: jeda 15-45 detik, 800 pesan & 200 penerima baru per hari (80 tanpa opt-in), kirim 07.00-21.00.
+  - Panel **Aturan anti-ban** di tampilan antrean (dari
+    `GET /sessions/:id/antiban/settings`, wa-api ≥ 566e1ad): jam kirim, pesan
+    terkirim hari ini/jam ini, penerima baru hari ini, dan pemanasan nomor, supaya
+    pesan yang tertahan (tetap `queued`) punya penjelasan.
+  - Jam kirim bisa diatur per sesi dari dashboard (`PATCH .../antiban/settings`
+    `{ jamKirim }`): sakelar **Abaikan jam kirim** untuk keadaan mendesak (dengan
+    konfirmasi) dan **Atur jam** untuk jendela khusus sesi atau kembali ke preset.
+    Pada Auto-Rotate, perubahan berlaku ke semua sesi terhubung.
+  - Jeda jam kirim hanya menahan broadcast (`pauseBatchOnly`); pesan satuan
+    (Start, Retry) tetap jalan.
+  - Reset Cooldown dilakukan dari panel wa-api (menu Monitor & Queue); dashboard belum punya tombolnya.
 
 - 👥 **CRM & Manajemen Audiens**:
   - Manajemen Kontak dengan dukungan variabel dinamis JSON (`nama`, `kota`, `tier`, `url`, dsb.).
@@ -275,12 +305,20 @@ Dashboard menggunakan sistem autentikasi aman tanpa pendaftaran publik terbuka:
   - Live preview tampilan balon chat WhatsApp (*WhatsApp Bubble Preview*).
   - Toolbar pemformatan teks (*bold*, *italic*, *strikethrough*, *monospace*).
   - Dukungan pengiriman media (Gambar, Dokumen PDF, Audio, Video) dan Lokasi GPS.
+  - Berkas media template disimpan permanen di storage dashboard
+    (`storage/app/public/media`, maks 16 MB) dan dihapus saat template dihapus
+    atau medianya diganti. Template lama yang medianya masih di penyimpanan
+    sementara wa-api (TTL 6 jam) ditandai "Media kedaluwarsa, unggah ulang".
 
 - 📥 **Inbox Dua Arah (masuk + terkirim)**:
-  - Pesan pelanggan diterima lewat webhook dari wa-api dan disimpan di database
-    dashboard sendiri. Pesan yang dikirim operator dibaca dari wa-api saat
-    percakapan dibuka, karena pengiriman berjalan langsung dari browser ke
-    gateway dan tidak pernah melewati dashboard.
+  - Kedua arah dibaca langsung dari wa-api: pesan masuk dari arsip `/inbound`
+    dan `/inbound/conversations` (hanya obrolan pribadi; pesan grup tidak
+    dicampur), pesan keluar dari
+    `/messages`. Dashboard tidak menyimpan salinan pesan, jadi hanya ada satu
+    sumber kebenaran. Token OTP di teks pesan disamarkan sebelum tampil.
+  - Daftar dan utas diperbarui otomatis tiap 20 detik selama tab terlihat.
+  - Balasan operator dikirim dengan prioritas tinggi, sehingga tidak antre di
+    belakang blast yang sedang berjalan.
   - Tampilan gelembung seperti WhatsApp: pesan keluar hijau di kanan dengan
     centang status (`queued`/`sent`/`delivered`/`read`/`failed`), pesan masuk
     terang di kiri, dan pemisah hari. Masuk dan terkirim berada dalam satu alur,
@@ -293,11 +331,10 @@ Dashboard menggunakan sistem autentikasi aman tanpa pendaftaran publik terbuka:
     beserta pesannya.
   - Daftar percakapan per nomor dengan pencarian isi pesan, termasuk nomor yang
     baru menerima blast dan belum pernah membalas.
-  - Bila gateway tidak dapat dihubungi, pesan masuk tetap tampil dan halaman
-    memberi tahu bahwa riwayat terkirim tidak dapat dimuat.
-  - Riwayat masuk sebelum webhook terpasang diisi lewat
-    `php artisan inbox:backfill` (idempoten, menyamarkan token OTP).
-  - Status kampanye (`sent`/`delivered`/`read`/`failed`) diperbarui otomatis dari
+  - Bila riwayat terkirim gagal dimuat, pesan masuk tetap tampil dengan
+    pemberitahuan. Bila arsip pesan masuk wa-api tidak terjangkau, Inbox
+    menampilkan galat (tidak ada salinan lokal sebagai cadangan).
+  - Status broadcast (`sent`/`delivered`/`read`/`failed`) diperbarui otomatis dari
     event `message.status`, dengan penghitungan idempoten.
 
 ---

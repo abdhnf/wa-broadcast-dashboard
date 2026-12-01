@@ -17,7 +17,7 @@ Route::get('/auth/launch', function () {
 });
 
 /*
-| Data CRM (kontak, grup, template, kampanye).
+| Data CRM (kontak, grup, template, broadcast).
 |
 | Otorisasi memakai API key wa-api milik pengguna, dikirim sebagai header
 | X-API-Key. CrmController memverifikasinya ke wa-api lalu mengunci query pada
@@ -46,12 +46,16 @@ Route::prefix('api/crm')->group(function () {
     Route::patch('/templates/{id}', [CrmController::class, 'updateTemplate']);
     Route::delete('/templates/{id}', [CrmController::class, 'destroyTemplate']);
 
+    // Media template disimpan di storage dashboard (permanen), bukan di
+    // `/media/upload` wa-api yang menghapus berkas setelah 6 jam.
+    Route::post('/media', [CrmController::class, 'uploadMedia']);
+
     Route::get('/campaigns', [CrmController::class, 'campaigns']);
     Route::post('/campaigns', [CrmController::class, 'storeCampaign']);
     Route::patch('/campaigns/{id}', [CrmController::class, 'updateCampaign']);
     Route::delete('/campaigns/{id}', [CrmController::class, 'destroyCampaign']);
 
-    // Inbox: pesan masuk yang dikirim wa-api lewat webhook.
+    // Inbox: dibaca dari arsip `/inbound` dan `/messages` wa-api.
     Route::get('/inbox', [CrmController::class, 'inbox']);
     Route::get('/inbox/conversation', [CrmController::class, 'conversation']);
 });

@@ -23,7 +23,16 @@ import {
 import { WhatsAppFormattingToolbar } from '../components/WhatsAppFormattingToolbar';
 import { MediaUploadField } from '../components/MediaUploadField';
 import { WhatsAppBubblePreview } from '../components/WhatsAppBubblePreview';
-import { createTemplate, deleteTemplate, fetchTemplates, updateTemplate } from '../lib/api';
+import { createTemplate, deleteTemplate, fetchTemplates, updateTemplate, uploadTemplateMedia } from '../lib/api';
+
+/**
+ * URL unggahan sementara wa-api (`/api/v1/media/<id>`), dihapus otomatis
+ * setelah 6 jam. Template lama yang masih memakainya harus diunggah ulang.
+ * Aturannya sama dengan `mediaEphemeral` di CrmController::templatePayload().
+ */
+function isEphemeralMediaUrl(url) {
+  return typeof url === 'string' && url.includes('/api/v1/media/');
+}
 
 export function TemplatesPage({ onTemplatesChange, contacts = [] }) {
   const [templates, setTemplates] = useState([]);
@@ -249,9 +258,19 @@ export function TemplatesPage({ onTemplatesChange, contacts = [] }) {
                           <span>Lokasi GPS</span>
                         </span>
                       ) : isMedia ? (
-                        <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-honey-wash  text-honey-deep border border-honey-line dark:border-amber-800/50">
-                          <Image className="w-3 h-3 text-amber-500" />
-                          <span className="capitalize">{tpl.mediaType || 'Media'}</span>
+                        <span className="inline-flex flex-wrap items-center gap-1">
+                          <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-honey-wash  text-honey-deep border border-honey-line dark:border-amber-800/50">
+                            <Image className="w-3 h-3 text-amber-500" />
+                            <span className="capitalize">{tpl.mediaType || 'Media'}</span>
+                          </span>
+                          {isEphemeralMediaUrl(tpl.mediaUrl) && (
+                            <span
+                              className="inline-flex items-center text-[11px] px-2 py-0.5 rounded bg-clay-wash text-clay-deep border border-clay-line"
+                              title="Berkas media template ini dititipkan di wa-api dan sudah atau akan terhapus otomatis. Edit template lalu unggah ulang berkasnya."
+                            >
+                              Media kedaluwarsa, unggah ulang
+                            </span>
+                          )}
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-surface-sunken bg-surface-alt text-ink-soft text-ink-soft border border-line border-line">
@@ -380,6 +399,14 @@ export function TemplatesPage({ onTemplatesChange, contacts = [] }) {
                   </select>
                 </div>
 
+                {isEphemeralMediaUrl(mediaUrl) && (
+                  <div className="p-2.5 rounded-lg bg-clay-wash border border-clay-line text-[11px] text-clay-deep">
+                    Berkas media template ini masih menunjuk ke penyimpanan sementara wa-api, yang
+                    menghapus berkas setelah 6 jam. Blast dengan template ini akan gagal mengirim
+                    media. Unggah ulang berkasnya di bawah lalu simpan.
+                  </div>
+                )}
+
                 <MediaUploadField
                   mediaUrl={mediaUrl}
                   onMediaChange={setMediaUrl}
@@ -387,6 +414,8 @@ export function TemplatesPage({ onTemplatesChange, contacts = [] }) {
                   onMediaTypeChange={setMediaType}
                   fileName={fileName}
                   onFileNameChange={setFileName}
+                  uploader={uploadTemplateMedia}
+                  storageNote="Berkas disimpan permanen di server dashboard dan dihapus saat template dihapus atau medianya diganti."
                 />
               </div>
             )}

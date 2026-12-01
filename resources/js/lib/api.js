@@ -300,20 +300,13 @@ export function fetchUsage({ signal } = {}) {
 }
 
 /**
- * Pengaturan gateway (khusus admin di wa-api).
- * Non-admin menerima 403 dengan `status` 403 pada ApiError, sehingga pemanggil
- * bisa membedakannya dari kegagalan jaringan.
+ * Daftar pesan. `lite: true` meminta `fields=lite` (field tabel antrean saja,
+ * teks dipotong 200 karakter). wa-api tidak pernah mengirim `mediaBase64` di
+ * daftar; penggantinya `hasMedia`.
  */
-export function fetchRemoteSettings({ signal } = {}) {
-  return apiFetch('/settings', { signal }).then((res) => res?.settings);
-}
-
-export function updateRemoteSettings(patchBody) {
-  return apiFetch('/settings', { method: 'PATCH', body: patchBody });
-}
-
-export function fetchMessages(sessionId = 'all', { signal, batchId, limit, offset, status, phones } = {}) {
+export function fetchMessages(sessionId = 'all', { signal, batchId, limit, offset, status, phones, lite } = {}) {
   const params = new URLSearchParams();
+  if (lite) params.set('fields', 'lite');
   if (batchId) params.set('batchId', batchId);
   if (limit != null) params.set('limit', String(limit));
   if (offset != null) params.set('offset', String(offset));
@@ -326,6 +319,9 @@ export function fetchMessages(sessionId = 'all', { signal, batchId, limit, offse
       return Object.assign(list, {
         messages: list,
         total: typeof res?.total === 'number' ? res.total : list.length,
+        // Jam server saat respons dibuat: dasar hitung mundur pacing supaya
+        // tidak terpengaruh selisih jam browser.
+        serverNow: typeof res?.serverNow === 'number' ? res.serverNow : null,
       });
     });
 }
@@ -435,12 +431,15 @@ export function sendBulk({ sessionId, recipients, text, priority = 'normal' }) {
  *
  * Berbeda dari `sendBulk` (satu teks seragam), bentuk ini menjaga personalisasi
  * (variabel kustom, spintax) dan mendukung pesan media/lokasi. `batchId` dipasok
- * klien supaya kontrol kampanye (pause/resume/clear) punya sasaran yang stabil.
+ * klien supaya kontrol broadcast (pause/resume/clear) punya sasaran yang stabil.
  */
-export function sendBulkMessages({ sessionId, batchId, priority = 'normal', messages }) {
+export function sendBulkMessages({ sessionId, batchId, optIn = false, messages }) {
+  // wa-api selalu memasukkan send-bulk ke antrean normal (priority diabaikan).
+  // `optIn` = penerima sudah memberi izin; tanpa itu preset broadcast memakai
+  // anggaran kontak baru yang lebih kecil.
   const body = {
     sessionId: sessionId || 'auto',
-    priority,
+    optIn: optIn === true,
     messages: (messages || [])
       .map((m) => ({ ...m, to: normalizePhone(m.to) }))
       .filter((m) => m.to),
@@ -476,42 +475,58 @@ export function fetchBatchStatus(batchId, { signal } = {}) {
 }
 
 /**
- * Whitelist penerima kampanye (contactGraph).
- *
- * Approval terikat pasangan (batchId, nomor): penerima yang didaftarkan hanya
- * lolos handshake pada batch tersebut, di pengiriman lain nomor yang sama tetap
- * wajib handshake.
+ * Ringkasan satu broadcast (batch): hitungan per status atas SELURUH pesan,
+ * `pending`, `done`, `isPaused`, `pauseReason`, dan `recipients`
+ * (`{ id, to, sessionId, status, errorDetail, createdAt, updatedAt }`, maks.
+ * 5.000, `truncated` bila lebih).
  */
-export function fetchBatchApproval(sessionId, batchId, { signal } = {}) {
-  return apiFetch(
-    `/sessions/${encodeURIComponent(sessionId)}/contact-graph/batch/${encodeURIComponent(batchId)}`,
-    { signal }
-  );
+export function fetchBatchSummary(batchId, { signal } = {}) {
+  return apiFetch(`/batches/${encodeURIComponent(batchId)}/summary`, { signal });
 }
 
-export function approveBatchRecipients(sessionId, batchId, recipients) {
-  return apiFetch(`/sessions/${encodeURIComponent(sessionId)}/contact-graph/batch`, {
-    method: 'POST',
-    body: { batchId, recipients },
-  });
-}
-
-export function revokeBatchApproval(sessionId, batchId, recipient = null) {
-  return apiFetch(
-    `/sessions/${encodeURIComponent(sessionId)}/contact-graph/batch/${encodeURIComponent(batchId)}`,
-    { method: 'DELETE', body: recipient ? { recipient } : {} }
-  );
+/**
+ * Statistik pesan per rentang waktu (dihitung di SQL wa-api).
+ * Balasan: `{ since, until, groupBy, total, byStatus, buckets: [{ at, total, sent, ... }],
+ * batches: [{ batchId, total, byStatus, lastAt }] }`. Bucket memakai waktu masuk
+ * antrean (UTC) dan status pesan saat ini.
+ */
+export function fetchMessageStats({ since, until, groupBy = 'hour', sessionId, scope, signal } = {}) {
+  const params = new URLSearchParams();
+  if (scope === 'all') params.set('scope', 'all');
+  if (since) params.set('since', since);
+  if (until) params.set('until', until);
+  if (groupBy) params.set('groupBy', groupBy);
+  if (sessionId) params.set('sessionId', sessionId);
+  return apiFetch(`/messages/stats?${params.toString()}`, { signal });
 }
 
 export function fetchAntiBanStatus(sessionId, { signal } = {}) {
   return apiFetch(`/sessions/${encodeURIComponent(sessionId)}/antiban`, { signal });
 }
 
-export function updateAntiBanPreset(sessionId, preset, config = null) {
-  return apiFetch(`/sessions/${encodeURIComponent(sessionId)}/antiban`, {
-    method: 'PUT',
-    body: { preset, config },
+/**
+ * Setelan anti-ban ringkas (wa-api >= 566e1ad): preset + angka tiap preset,
+ * jam kirim (termasuk bypass dan jendela khusus sesi), batas kirim + pemakaian,
+ * kuota kontak baru, warm-up, dan `izin` (apa yang boleh diubah pemanggil).
+ */
+export function fetchAntiBanSettings(sessionId, { signal } = {}) {
+  return apiFetch(`/sessions/${encodeURIComponent(sessionId)}/antiban/settings`, { signal });
+}
+
+/**
+ * Ubah sebagian setelan anti-ban: `{ preset?, jamKirim? }`. `jamKirim` berisi
+ * `bypass`, `jendela` ({ mulai, selesai } atau null = ikut preset),
+ * `pesanSatuanIkut`, `batasPesanSatuanPerJam`. Preset `custom`/`config` khusus admin.
+ */
+export function updateAntiBanSettings(sessionId, patch) {
+  return apiFetch(`/sessions/${encodeURIComponent(sessionId)}/antiban/settings`, {
+    method: 'PATCH',
+    body: patch,
   });
+}
+
+export function updateAntiBanPreset(sessionId, preset) {
+  return updateAntiBanSettings(sessionId, { preset });
 }
 
 export function pauseQueue(sessionId, reason) {
@@ -533,9 +548,54 @@ export function clearQueue(sessionId, reason, batchId) {
 }
 
 /**
- * Unggah berkas media ke storage lokal Laravel lalu kirim URL publiknya ke wa-api.
- * Endpoint wa-api hanya menerima `mediaUrl` (tautan) atau `mediaBase64`, jadi
- * berkas harus punya URL yang bisa dijangkau server wa-api lebih dulu.
+ * Unggah media TEMPLATE ke storage dashboard (permanen).
+ *
+ * Template disimpan berhari-hari, jadi berkasnya tidak boleh dititipkan ke
+ * `/media/upload` wa-api yang menghapusnya setelah 6 jam. Server dashboard
+ * menyimpan berkas di disk `public` dan mengembalikan URL absolut
+ * (`APP_URL/storage/...`) yang diunduh wa-api saat pesan dikirim.
+ *
+ * Balasan: `{ id, url, fileName, mimeType, size, mediaType }`.
+ */
+export async function uploadTemplateMedia(file) {
+  const { apiKey } = getApiConfig();
+  if (!apiKey) {
+    throw new ApiError('API key belum tersinkron. Silakan masuk ulang dari panel wa-api.', 401);
+  }
+
+  const form = new FormData();
+  form.append('file', file);
+
+  let response;
+  try {
+    // Content-Type sengaja tidak diisi: browser menambahkan boundary multipart.
+    response = await fetch('/api/crm/media', {
+      method: 'POST',
+      headers: { 'X-API-Key': apiKey, Accept: 'application/json' },
+      body: form,
+    });
+  } catch {
+    throw new ApiError('Gagal mengunggah berkas: server dashboard tidak bisa dihubungi.', 0);
+  }
+
+  let payload = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+  if (response.status === 413) {
+    throw new ApiError('Berkas terlalu besar untuk diterima server dashboard.', 413, payload);
+  }
+  if (!response.ok || !payload?.url) {
+    throw new ApiError(extractErrorMessage(payload, response.status), response.status, payload);
+  }
+  return payload;
+}
+
+/**
+ * Unggah media SEKALI KIRIM ke wa-api (`/media/upload`, dihapus otomatis
+ * setelah 6 jam). Cocok untuk Playground; jangan dipakai untuk template.
  */
 export async function uploadMediaFile(file) {
   const { base, apiKey } = getApiConfig();
@@ -599,7 +659,7 @@ export function formatNumber(value) {
 
 export { STORAGE_USER, STORAGE_CONFIG };
 
-// ---------- Inbox (riwayat dua arah: masuk dari webhook, keluar dari wa-api) ----------
+// ---------- Inbox (riwayat dua arah: masuk dari arsip /inbound, keluar dari /messages wa-api) ----------
 
 /**
  * Daftar percakapan inbox.

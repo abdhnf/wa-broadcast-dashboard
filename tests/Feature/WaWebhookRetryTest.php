@@ -108,9 +108,10 @@ class WaWebhookRetryTest extends TestCase
     public function test_kiriman_ulang_setelah_sukses_tidak_diproses_dua_kali(): void
     {
         $this->kirim($this->payload('del-2'))->assertStatus(200);
-
-        // Tabel pesan masuk mencatat satu baris.
-        $this->assertSame(1, DB::table('wa_inbound_messages')->count());
+        $this->assertSame(
+            'processed',
+            DB::table('wa_webhook_events')->where('delivery_id', 'del-2')->value('status'),
+        );
 
         $r2 = $this->kirim($this->payload('del-2'));
         $r2->assertStatus(200);
@@ -118,7 +119,7 @@ class WaWebhookRetryTest extends TestCase
 
         $this->assertSame(
             1,
-            DB::table('wa_inbound_messages')->count(),
+            DB::table('wa_webhook_events')->where('delivery_id', 'del-2')->count(),
             'event sukses yang dikirim ulang tidak boleh diproses dua kali',
         );
     }

@@ -23,6 +23,7 @@ import {
   ApiError,
   fetchAutoRotateSettings,
   fetchMessages,
+  fetchMessageStats,
   fetchSessions,
   fetchUsage,
   formatNumber,
@@ -40,17 +41,11 @@ import {
 
 
 const POLL_INTERVAL_MS = 15000;
+// Jendela statistik: 7 hari ke belakang per jam (wa-api membatasi groupBy=hour
+// maksimal 31 hari). Cukup untuk "hari ini", grafik per jam, dan batch terbaru.
+const STATS_WINDOW_MS = 7 * 86_400_000;
 
-function isToday(iso) {
-  if (!iso) return false;
-  const d = new Date(iso);
-  const now = new Date();
-  return (
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate()
-  );
-}
+const sumStatuses = (byStatus, keys) => keys.reduce((acc, k) => acc + (Number(byStatus?.[k]) || 0), 0);
 
 function formatClock(iso) {
   if (!iso) return '-';
@@ -62,9 +57,12 @@ function formatClock(iso) {
 }
 
 
-export function DashboardPage({ onNavigate }) {
+export function DashboardPage({ onNavigate, campaigns = [] }) {
   const [sessions, setSessions] = useState([]);
   const [messages, setMessages] = useState([]);
+  // Statistik dari `GET /messages/stats` (dihitung di SQL wa-api atas seluruh
+  // pesan), bukan dari 50 pesan terakhir seperti sebelumnya.
+  const [stats, setStats] = useState(null);
   const [usage, setUsage] = useState(null);
   const [autoRotateEnabled, setAutoRotateEnabled] = useState(false);
   const [rotateSaving, setRotateSaving] = useState(false);
@@ -110,14 +108,24 @@ export function DashboardPage({ onNavigate }) {
     if (!silent) setLoading(true);
     setError('');
     try {
-      const [sessionsRes, messagesRes, usageRes, rotateRes] = await Promise.all([
+      const until = new Date();
+      const since = new Date(until.getTime() - STATS_WINDOW_MS);
+      const [sessionsRes, messagesRes, statsRes, usageRes, rotateRes] = await Promise.all([
         fetchSessions(),
-        fetchMessages('all'),
+        // Hanya untuk log terbaru dan rata-rata jeda; field ringkas saja.
+        fetchMessages('all', { limit: 50, lite: true }),
+        fetchMessageStats({
+          since: since.toISOString(),
+          until: until.toISOString(),
+          groupBy: 'hour',
+          scope: isAdmin && adminScope === 'all' ? 'all' : undefined,
+        }),
         fetchUsage(),
         fetchAutoRotateSettings(),
       ]);
       setSessions(sessionsRes);
       setMessages(Array.isArray(messagesRes) ? messagesRes : (messagesRes?.messages || []));
+      setStats(statsRes || null);
       setUsage(usageRes);
       if (rotateRes) setAutoRotateEnabled(Boolean(rotateRes.enabled));
       setLastSync(new Date());
@@ -128,7 +136,7 @@ export function DashboardPage({ onNavigate }) {
     } finally {
       setLoading(false);
     }
-  }, [handleAuthFailure]);
+  }, [handleAuthFailure, isAdmin, adminScope]);
 
   useEffect(() => {
     void loadAll();
@@ -164,12 +172,26 @@ export function DashboardPage({ onNavigate }) {
     );
   }, [messages, filteredSessions, isAdmin, adminScope, currentUser]);
 
-  // ---------- Metrik turunan dari data riil wa-api ----------
+  // ---------- Metrik dari statistik wa-api ----------
+  const campaignNameByBatch = useMemo(() => {
+    const map = new Map();
+    (campaigns || []).forEach((c) => {
+      if (c?.batchId) map.set(c.batchId, c.name);
+      if (c?.id != null) map.set(`camp_${c.id}`, c.name);
+    });
+    return map;
+  }, [campaigns]);
+
   const derived = useMemo(() => {
-    const todayMsgs = filteredMessages.filter((m) => isToday(m.timestamp));
-    const sentToday = todayMsgs.filter((m) => SUCCESS_STATUSES.includes(m.status)).length;
-    const failedToday = todayMsgs.filter((m) => FAILURE_STATUSES.includes(m.status)).length;
-    const queued = filteredMessages.filter((m) => QUEUED_STATUSES.includes(m.status)).length;
+    const buckets = Array.isArray(stats?.buckets) ? stats.buckets : [];
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    const todayBuckets = buckets.filter((b) => Date.parse(b.at) >= startOfToday.getTime());
+
+    // Bucket memakai waktu masuk antrean dan status pesan saat ini.
+    const sentToday = todayBuckets.reduce((acc, b) => acc + sumStatuses(b, SUCCESS_STATUSES), 0);
+    const failedToday = todayBuckets.reduce((acc, b) => acc + sumStatuses(b, FAILURE_STATUSES), 0);
+    const queued = sumStatuses(stats?.byStatus, QUEUED_STATUSES);
     const closed = sentToday + failedToday;
     const successRate = closed > 0 ? (sentToday / closed) * 100 : null;
 
@@ -178,40 +200,26 @@ export function DashboardPage({ onNavigate }) {
       ? paced.reduce((sum, m) => sum + Number(m.jitterDelayMs), 0) / paced.length
       : 0;
 
-    // Distribusi jam kirim (6 bucket terakhir yang punya aktivitas)
-    const buckets = new Map();
-    for (const m of filteredMessages) {
-      if (!m.timestamp) continue;
-      const d = new Date(m.timestamp);
-      const key = `${String(d.getHours()).padStart(2, '0')}:00`;
-      const entry = buckets.get(key) || { label: key, sent: 0, failed: 0 };
-      if (SUCCESS_STATUSES.includes(m.status)) entry.sent += 1;
-      else if (FAILURE_STATUSES.includes(m.status)) entry.failed += 1;
-      buckets.set(key, entry);
-    }
-    const hourly = [...buckets.values()].sort((a, b) => a.label.localeCompare(b.label)).slice(-8);
+    // 12 jam terakhir (jam lokal), termasuk jam tanpa pesan.
+    const hourly = buckets.slice(-12).map((b) => {
+      const d = new Date(b.at);
+      return {
+        label: `${String(d.getHours()).padStart(2, '0')}:00`,
+        sent: sumStatuses(b, SUCCESS_STATUSES),
+        failed: sumStatuses(b, FAILURE_STATUSES),
+      };
+    });
     const maxHourly = Math.max(1, ...hourly.map((h) => h.sent + h.failed));
 
-    // Kampanye/antrean batch dari batchId pesan
-    const batchMap = new Map();
-    for (const m of filteredMessages) {
-      const key = m.batchId || '__single__';
-      const entry = batchMap.get(key) || {
-        id: key,
-        name: m.batchId ? `Batch Blast ${m.batchId.replace(/^batch_/, '')}` : 'Pesan Individual (Playground)',
-        total: 0,
-        done: 0,
-        failed: 0,
-        createdAt: m.timestamp,
-        sessionId: m.sessionId,
-      };
-      entry.total += 1;
-      if (SUCCESS_STATUSES.includes(m.status)) entry.done += 1;
-      if (FAILURE_STATUSES.includes(m.status)) entry.failed += 1;
-      if (m.timestamp && (!entry.createdAt || m.timestamp > entry.createdAt)) entry.createdAt = m.timestamp;
-      batchMap.set(key, entry);
-    }
-    const batches = [...batchMap.values()].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 6);
+    const batches = (Array.isArray(stats?.batches) ? stats.batches : []).slice(0, 6).map((b) => ({
+      id: b.batchId,
+      name: campaignNameByBatch.get(b.batchId) || `Broadcast ${b.batchId}`,
+      total: b.total,
+      done: sumStatuses(b.byStatus, SUCCESS_STATUSES),
+      failed: sumStatuses(b.byStatus, FAILURE_STATUSES),
+      pending: sumStatuses(b.byStatus, QUEUED_STATUSES),
+      createdAt: b.lastAt ? String(b.lastAt).replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(b.lastAt) ? '' : 'Z') : null,
+    }));
 
     const recent = filteredMessages.slice(0, 8);
 
@@ -228,7 +236,7 @@ export function DashboardPage({ onNavigate }) {
       batches,
       recent,
     };
-  }, [filteredMessages, filteredSessions]);
+  }, [stats, filteredMessages, filteredSessions, campaignNameByBatch]);
 
   const quotaLimit = usage?.quotaLimit ?? 0;
   const usedInPeriod = usage?.usedInPeriod ?? 0;
@@ -432,7 +440,7 @@ export function DashboardPage({ onNavigate }) {
             })}
           </div>
           <div className="text-[10px] text-ink-faint mt-1">
-            Distribusi pengiriman per jam dari log pesan terbaru
+            Pesan per jam, 12 jam terakhir (status saat ini)
           </div>
         </div>
       </div>
@@ -589,7 +597,7 @@ export function DashboardPage({ onNavigate }) {
                 Batch Broadcast Terbaru
               </h2>
               <p className="text-[11px] text-ink-muted text-ink-muted">
-                Dikelompokkan dari batch_id pesan di wa-api
+                Dari statistik wa-api, 7 hari terakhir
               </p>
             </div>
             <Button onClick={() => onNavigate('broadcast')} variant="outline" size="sm" className="text-xs h-7">
@@ -602,7 +610,7 @@ export function DashboardPage({ onNavigate }) {
             <table className="w-full text-left text-xs text-ink-soft text-ink-soft min-w-[560px]">
               <thead className="bg-shell bg-surface text-ink-soft text-ink-muted uppercase text-[10px] tracking-wider font-semibold border-b border-line border-line">
                 <tr>
-                  <th className="py-2.5 px-4">Batch</th>
+                  <th className="py-2.5 px-4">Broadcast</th>
                   <th className="py-2.5 px-4">Progres</th>
                   <th className="py-2.5 px-4 text-right">Waktu</th>
                 </tr>
@@ -612,8 +620,8 @@ export function DashboardPage({ onNavigate }) {
                   <tr>
                     <td colSpan={3} className="py-6 px-4 text-center text-ink-faint text-[11px]">
                       {isAdmin && adminScope === 'me'
-                        ? 'Belum ada batch blast yang dikirim dari akun admin.'
-                        : 'Belum ada batch blast tercatat.'}
+                        ? 'Belum ada broadcast yang dikirim dari akun admin dalam 7 hari terakhir.'
+                        : 'Belum ada broadcast dalam 7 hari terakhir.'}
                     </td>
                   </tr>
                 )}
@@ -621,7 +629,9 @@ export function DashboardPage({ onNavigate }) {
                   <tr key={b.id} className="hover:bg-surface-alt/60 transition-colors">
                     <td className="py-3 px-4 font-semibold text-ink text-ink">
                       <div>{b.name}</div>
-                      <div className="text-[10px] text-ink-faint mt-0.5">{b.sessionId}</div>
+                      <div className="text-[10px] text-ink-faint font-mono mt-0.5">
+                        {b.id}{b.pending > 0 ? ` · ${b.pending} masih antre` : ''}
+                      </div>
                     </td>
                     <td className="py-3 px-4 w-48">
                       <div className="flex items-center justify-between text-[10px] mb-1">

@@ -1,7 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
-  Key,
-  Shield,
   CheckCircle2,
   Copy,
   Check,
@@ -9,175 +7,142 @@ import {
   EyeOff,
   Server,
   AlertCircle,
-  Info,
-  RefreshCw
+  ExternalLink,
+  Smartphone,
+  User,
+  Webhook,
 } from 'lucide-react';
 import { Button } from '../components/ui/Button';
 import { Badge } from '../components/ui/Badge';
-import { Switch } from '../components/ui/Switch';
-import {
-  fetchRemoteSettings,
-  fetchSessions,
-  getApiConfig,
-  updateRemoteSettings,
-  STORAGE_USER,
-} from '../lib/api';
+import { fetchSessions, getApiConfig } from '../lib/api';
+import { resolveWaPanelUrl } from '../lib/endpoints';
 
 /**
- * Halaman Konfigurasi.
+ * Halaman Info Koneksi.
  *
- * Sumber kebenaran ada di `wa-api` (endpoint `/settings`), karena pengaturan
- * autentikasi berlaku untuk gateway, bukan untuk dashboard ini. Sebelumnya
- * halaman ini hanya mengubah state React dan tombol simpannya tidak melakukan
- * apa pun, sehingga pengguna mengira pengaturan tersimpan padahal hilang saat
- * halaman dimuat ulang.
- *
- * Seluruh endpoint `/settings` di wa-api khusus admin, jadi pengguna non-admin
- * hanya melihat salinan read-only.
+ * Hanya menampilkan, tidak mengubah apa pun. Pengaturan gateway (login Google,
+ * Turnstile, pendaftaran, URL dashboard, mail) milik wa-api dan diubah lewat
+ * panelnya; dulu halaman ini menyalin sebagian form itu, dan salinannya keliru
+ * (origin/callback Google menunjuk ke dashboard, beberapa field tidak ada).
+ * Sekarang halaman ini menjawab tiga pertanyaan saja: dashboard terhubung ke
+ * gateway mana, dengan akun dan kunci apa, dan alamat apa yang perlu
+ * didaftarkan di wa-api.
  */
+
+const STATUS_SESI = {
+  connected: { label: 'Terhubung', tone: 'text-brand-deep border-brand-line bg-brand-wash' },
+  connecting: { label: 'Menghubungkan', tone: 'text-honey border-honey-line bg-honey-wash' },
+  qr: { label: 'Menunggu QR', tone: 'text-honey border-honey-line bg-honey-wash' },
+};
+
+function labelSesi(status) {
+  return STATUS_SESI[status] || { label: 'Terputus', tone: 'text-ink-muted border-line bg-surface-alt' };
+}
+
+/** Kunci tersamar: cukup untuk mengenali kunci mana yang dipakai. */
+function samarkanKunci(kunci) {
+  if (!kunci) return '';
+  if (kunci.length <= 12) return '•'.repeat(kunci.length);
+  return `${kunci.slice(0, 8)}${'•'.repeat(12)}${kunci.slice(-4)}`;
+}
+
+function BarisSalin({ label, value, display, mono = true, hint, copied, onCopy, children }) {
+  return (
+    <div>
+      <span className="text-[11px] font-medium text-ink-muted block mb-1">{label}</span>
+      <div className="flex items-center gap-1.5">
+        <div
+          className={`flex-1 min-w-0 h-8 px-3 rounded-lg bg-shell border border-line text-xs text-ink-soft flex items-center ${
+            mono ? 'font-mono' : ''
+          }`}
+        >
+          <span className="truncate">{display ?? value ?? '-'}</span>
+        </div>
+        {children}
+        {value && (
+          <button
+            type="button"
+            onClick={onCopy}
+            className="h-8 w-8 shrink-0 inline-flex items-center justify-center rounded-lg border border-line text-ink-faint hover:text-ink cursor-pointer"
+            aria-label={`Salin ${label}`}
+            title={`Salin ${label}`}
+          >
+            {copied ? <Check className="w-3.5 h-3.5 text-brand-deep" /> : <Copy className="w-3.5 h-3.5" />}
+          </button>
+        )}
+      </div>
+      {hint && <p className="text-[10px] text-ink-faint mt-1">{hint}</p>}
+    </div>
+  );
+}
+
 export function SettingsPage({ user, sessions = [] }) {
-  const [remote, setRemote] = useState(null);
-  const [isAdmin, setIsAdmin] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState(null);
+  const [testing, setTesting] = useState(false);
   const [showApiKey, setShowApiKey] = useState(false);
   const [copiedField, setCopiedField] = useState(null);
 
-  const [form, setForm] = useState({
-    registrationEnabled: true,
-    googleAuthEnabled: false,
-    googleClientId: '',
-    googleClientSecret: '',
-    googleAllowedDomains: '',
-    blastDashboardUrl: '',
-  });
-
   const apiConfig = getApiConfig();
-  const activeApiKey = user?.apiKey || apiConfig?.apiKey || '';
-
+  const apiKey = user?.apiKey || apiConfig?.apiKey || '';
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const panelUrl = resolveWaPanelUrl();
+  const webhookUrl = origin ? `${origin}/api/wa/webhook` : '';
 
-  const copyToClipboard = (text, fieldName) => {
-    navigator.clipboard?.writeText(text);
-    setCopiedField(fieldName);
+  const salin = (teks, kolom) => {
+    navigator.clipboard?.writeText(teks);
+    setCopiedField(kolom);
     setTimeout(() => setCopiedField(null), 2000);
   };
 
-  /**
-   * Muat pengaturan dari wa-api.
-   *
-   * 403 berarti akun ini bukan admin — bukan kegagalan, hanya akses terbatas;
-   * itu dibedakan dari galat jaringan supaya pesannya tidak menyesatkan.
-   */
-  const loadSettings = useCallback(async () => {
-    setLoading(true);
-    try {
-      const settings = await fetchRemoteSettings();
-      setRemote(settings);
-      setIsAdmin(true);
-      setForm({
-        registrationEnabled: Boolean(settings?.registrationEnabled),
-        googleAuthEnabled: Boolean(settings?.googleAuthEnabled),
-        googleClientId: settings?.googleClientId || '',
-        // Secret tidak pernah dikirim balik oleh server; dibiarkan kosong dan
-        // hanya ditulis bila pengguna mengetik nilai baru.
-        googleClientSecret: '',
-        googleAllowedDomains: settings?.googleAllowedDomains || '',
-        blastDashboardUrl: settings?.blastDashboardUrl || '',
-      });
-      setFeedback(null);
-    } catch (err) {
-      if (err?.status === 403) {
-        setIsAdmin(false);
-        setFeedback(null);
-      } else {
-        setFeedback({ tone: 'error', message: err?.message || 'Gagal memuat pengaturan dari wa-api.' });
-      }
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadSettings();
-  }, [loadSettings]);
-
   const handleTestConnection = async () => {
     setFeedback(null);
+    setTesting(true);
+    const mulai = performance.now();
     try {
       const list = await fetchSessions();
+      const ms = Math.round(performance.now() - mulai);
+      const terhubung = list.filter((s) => s.status === 'connected').length;
       setFeedback({
         tone: 'success',
-        message: `Terhubung ke ${apiConfig?.base || 'wa-api'}. Ditemukan ${list.length} sesi WhatsApp pada akun ini.`,
+        message: `Terhubung ke ${apiConfig?.base || 'wa-api'} dalam ${ms} ms. ${list.length} sesi pada akun ini, ${terhubung} terhubung.`,
       });
     } catch (err) {
       setFeedback({ tone: 'error', message: err?.message || 'Tidak bisa menghubungi wa-api.' });
-    }
-  };
-
-  const handleSave = async () => {
-    setSaving(true);
-    setFeedback(null);
-    try {
-      // Hanya field yang benar-benar diubah yang dikirim, supaya secret lama
-      // tidak ikut tertimpa nilai kosong.
-      const payload = {
-        registrationEnabled: form.registrationEnabled,
-        googleAuthEnabled: form.googleAuthEnabled,
-        googleClientId: form.googleClientId.trim(),
-        googleAllowedDomains: form.googleAllowedDomains.trim(),
-        blastDashboardUrl: form.blastDashboardUrl.trim(),
-      };
-      if (form.googleClientSecret.trim()) {
-        payload.googleClientSecret = form.googleClientSecret.trim();
-      }
-
-      await updateRemoteSettings(payload);
-      setFeedback({ tone: 'success', message: 'Pengaturan tersimpan di wa-api dan langsung berlaku untuk semua klien.' });
-      await loadSettings();
-    } catch (err) {
-      setFeedback({ tone: 'error', message: err?.message || 'Gagal menyimpan pengaturan.' });
     } finally {
-      setSaving(false);
+      setTesting(false);
     }
   };
-
-  const fieldClass =
-    'w-full h-8 px-3 rounded-lg bg-shell bg-surface border border-line border-line text-xs text-ink text-ink-soft font-mono focus:outline-none focus:border-brand disabled:opacity-60';
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-line border-line">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-line">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-ink dark:text-white">
-            Konfigurasi Gateway & Autentikasi
-          </h1>
-          <p className="text-xs text-ink-muted text-ink-muted mt-0.5">
-            {isAdmin
-              ? 'Pengaturan tersimpan di wa-api dan berlaku untuk seluruh klien, termasuk panel dan dashboard ini.'
-              : 'Akun ini bukan admin, jadi pengaturan hanya bisa dilihat, bukan diubah.'}
+          <h1 className="text-xl font-bold tracking-tight text-ink dark:text-white">Info Koneksi</h1>
+          <p className="text-xs text-ink-muted mt-0.5">
+            Gateway, akun, dan alamat integrasi yang dipakai dashboard ini. Pengaturan gateway diubah di panel wa-api.
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <Button onClick={handleTestConnection} variant="outline" size="sm">
+          <Button onClick={handleTestConnection} variant="outline" size="sm" disabled={testing}>
             <Server className="w-3.5 h-3.5 mr-1 text-brand-deep" />
-            <span>Test Koneksi</span>
+            <span>{testing ? 'Menguji...' : 'Test Koneksi'}</span>
           </Button>
-          {isAdmin && (
-            <Button onClick={handleSave} variant="default" size="sm" disabled={saving || loading}>
-              {saving ? 'Menyimpan...' : 'Simpan Konfigurasi'}
-            </Button>
-          )}
+          <Button asChild variant="default" size="sm">
+            <a href={`${panelUrl}`} target="_blank" rel="noreferrer">
+              <ExternalLink className="w-3.5 h-3.5 mr-1" />
+              <span>Buka Panel wa-api</span>
+            </a>
+          </Button>
         </div>
       </div>
 
       {feedback && (
         <div
+          role={feedback.tone === 'error' ? 'alert' : 'status'}
           className={`p-3 rounded-lg border flex items-start gap-2.5 text-xs ${
             feedback.tone === 'success'
-              ? 'bg-brand-wash  border-brand-line text-brand-deep'
-              : 'bg-clay-wash  border-clay-line text-clay-deep'
+              ? 'bg-brand-wash border-brand-line text-brand-deep'
+              : 'bg-clay-wash border-clay-line text-clay-deep'
           }`}
         >
           {feedback.tone === 'success' ? (
@@ -189,252 +154,116 @@ export function SettingsPage({ user, sessions = [] }) {
         </div>
       )}
 
-      {!isAdmin && !loading && (
-        <div className="p-3 rounded-lg bg-honey-wash dark:bg-amber-950/30 border border-honey-line flex items-start gap-2.5 text-xs text-amber-800 text-honey">
-          <Shield className="w-4 h-4 shrink-0 mt-px" />
-          <span>Pengaturan autentikasi hanya dapat diubah oleh admin wa-api lewat panel.</span>
-        </div>
-      )}
-
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Kolom Kiri: Koneksi ke wa-api */}
-        <div className="border border-line border-line rounded-lg p-5 bg-surface bg-surface space-y-4">
+        {/* Gateway */}
+        <section className="border border-line rounded-lg p-5 bg-surface space-y-4">
+          <div className="flex items-center gap-2">
+            <Server className="w-4 h-4 text-brand-deep" />
+            <h2 className="text-sm font-bold text-ink dark:text-white">Gateway wa-api</h2>
+          </div>
+
+          <BarisSalin
+            label="URL API"
+            value={apiConfig?.base || ''}
+            hint="Dihubungi langsung oleh browser. Diatur lewat VITE_WA_API_BASE saat build, atau mengikuti host halaman ini."
+            copied={copiedField === 'base'}
+            onCopy={() => salin(apiConfig?.base || '', 'base')}
+          />
+
+          <BarisSalin
+            label="API key"
+            value={apiKey}
+            display={showApiKey ? apiKey : samarkanKunci(apiKey)}
+            hint="Didapat saat masuk lewat link peluncuran + PIN. Bila kunci di-rotate di panel, keluar lalu masuk ulang."
+            copied={copiedField === 'key'}
+            onCopy={() => salin(apiKey, 'key')}
+          >
+            {apiKey && (
+              <button
+                type="button"
+                onClick={() => setShowApiKey((v) => !v)}
+                className="h-8 w-8 shrink-0 inline-flex items-center justify-center rounded-lg border border-line text-ink-faint hover:text-ink cursor-pointer"
+                aria-label={showApiKey ? 'Sembunyikan API key' : 'Tampilkan API key'}
+              >
+                {showApiKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              </button>
+            )}
+          </BarisSalin>
+        </section>
+
+        {/* Akun */}
+        <section className="border border-line rounded-lg p-5 bg-surface space-y-4">
+          <div className="flex items-center gap-2">
+            <User className="w-4 h-4 text-brand-deep" />
+            <h2 className="text-sm font-bold text-ink dark:text-white">Akun</h2>
+          </div>
+
+          <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-xs">
+            <dt className="text-ink-muted">Nama</dt>
+            <dd className="text-ink font-medium">{user?.name || '-'}</dd>
+            <dt className="text-ink-muted">Email</dt>
+            <dd className="text-ink">{user?.email || '-'}</dd>
+            <dt className="text-ink-muted">Peran</dt>
+            <dd>
+              <Badge variant="outline" className="text-[10px] capitalize">{user?.role || 'user'}</Badge>
+            </dd>
+          </dl>
+
           <div>
-            <h2 className="text-sm font-bold text-ink dark:text-white">Koneksi Server WA API</h2>
-            <p className="text-xs text-ink-muted text-ink-muted">
-              Endpoint backend Fastify yang mengelola Baileys dan antrean
-            </p>
-          </div>
-
-          <div className="space-y-3.5">
-            <div>
-              <label className="text-[11px] font-medium text-ink-soft text-ink-muted block mb-1">
-                URL Endpoint Aktif
-              </label>
-              <input type="text" value={apiConfig?.base || ''} readOnly className={fieldClass} />
-              <p className="text-[10px] text-ink-faint text-ink-faint mt-1">
-                URL diatur lewat <code className="font-mono">VITE_WA_API_BASE</code> saat build, atau otomatis mengikuti host
-                halaman ini. Diubah lewat pengaturan di bawah, bukan dari kolom ini.
-              </p>
-            </div>
-
-            <div>
-              <label className="text-[11px] font-medium text-ink-soft text-ink-muted block mb-1">
-                API Key Gateway Aktif
-              </label>
-              <div className="relative">
-                <input
-                  type={showApiKey ? 'text' : 'password'}
-                  value={activeApiKey}
-                  readOnly
-                  className={fieldClass}
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowApiKey(!showApiKey)}
-                  className="absolute right-2.5 top-2 text-ink-faint hover:text-ink-soft dark:hover:text-ink-soft cursor-pointer"
-                >
-                  {showApiKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                </button>
-              </div>
-              <p className="text-[10px] text-ink-faint text-ink-faint mt-1">
-                Disinkronkan otomatis saat login lewat link peluncuran + PIN.
-              </p>
-            </div>
-
-            <div className="p-3 bg-shell bg-surface rounded-lg border border-line border-line text-[11px] text-ink-soft text-ink-muted space-y-1">
-              <span className="font-semibold text-ink text-ink-soft block">Sesi WhatsApp Terhubung</span>
-              <p>
-                {sessions.length > 0
-                  ? `${sessions.length} sesi terdaftar di akun ini.`
-                  : 'Belum ada sesi WhatsApp pada akun ini. Hubungkan nomor lewat panel wa-api.'}
-              </p>
-            </div>
-
-            <div>
-              <label className="text-[11px] font-medium text-ink-soft text-ink-muted block mb-1">
-                URL Dashboard Blast
-              </label>
-              <input
-                type="text"
-                value={form.blastDashboardUrl}
-                onChange={(e) => setForm({ ...form, blastDashboardUrl: e.target.value })}
-                disabled={!isAdmin}
-                placeholder="http://host:8085"
-                className={fieldClass}
-              />
-              <p className="text-[10px] text-ink-faint text-ink-faint mt-1">
-                Dipakai saat wa-api membuat link peluncuran ke dashboard ini.
-              </p>
-            </div>
-          </div>
-        </div>
-
-        {/* Kolom Kanan: Pengaturan autentikasi (tersimpan di wa-api) */}
-        <div className="border border-line border-line rounded-lg p-5 bg-surface bg-surface space-y-4">
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <h2 className="text-sm font-bold text-ink dark:text-white">Pilihan Autentikasi</h2>
-              <p className="text-xs text-ink-muted text-ink-muted">
-                Berlaku di wa-api, bukan hanya di dashboard ini
-              </p>
-            </div>
-            <Button variant="ghost" size="sm" onClick={() => void loadSettings()} disabled={loading} className="h-7">
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            </Button>
-          </div>
-
-          <div className="space-y-4">
-            <div className="flex items-center justify-between p-3 rounded-lg bg-shell bg-surface border border-line border-line">
-              <div className="space-y-0.5">
-                <span className="text-xs font-semibold text-ink dark:text-white block">Izinkan Registrasi Publik</span>
-                <p className="text-[11px] text-ink-muted text-ink-muted">
-                  Berlaku untuk form registrasi email/password di panel wa-api.
-                </p>
-              </div>
-              <Switch
-                checked={form.registrationEnabled}
-                disabled={!isAdmin}
-                onCheckedChange={(val) => setForm({ ...form, registrationEnabled: val })}
-              />
-            </div>
-
-            <div className="p-3 rounded-lg bg-shell bg-surface border border-line border-line space-y-3">
-              <div className="flex items-center justify-between">
-                <div>
-                  <span className="text-xs font-semibold text-ink dark:text-white block">
-                    Google OAuth 2.0 Single Sign-On
-                  </span>
-                  <p className="text-[11px] text-ink-muted text-ink-muted">User Google baru otomatis dibuatkan akun.</p>
-                </div>
-                <Switch
-                  checked={form.googleAuthEnabled}
-                  disabled={!isAdmin}
-                  onCheckedChange={(val) => setForm({ ...form, googleAuthEnabled: val })}
-                />
-              </div>
-
-              {form.googleAuthEnabled && (
-                <div className="space-y-3 pt-2 border-t border-line border-line">
-                  <div>
-                    <label className="text-[11px] font-medium text-ink-soft text-ink-muted block mb-1">
-                      Google Client ID
-                    </label>
-                    <input
-                      type="text"
-                      value={form.googleClientId}
-                      onChange={(e) => setForm({ ...form, googleClientId: e.target.value })}
-                      disabled={!isAdmin}
-                      placeholder="123456789-abc.apps.googleusercontent.com"
-                      className={fieldClass}
-                    />
-                  </div>
-
-                  <div>
-                    <label className="text-[11px] font-medium text-ink-soft text-ink-muted block mb-1">
-                      Google Client Secret
-                    </label>
-                    <input
-                      type="password"
-                      value={form.googleClientSecret}
-                      onChange={(e) => setForm({ ...form, googleClientSecret: e.target.value })}
-                      disabled={!isAdmin}
-                      placeholder={
-                        remote?.hasClientSecret
-                          ? 'Sudah tersimpan (isi hanya bila ingin mengganti)'
-                          : 'Belum diisi'
-                      }
-                      className={fieldClass}
-                    />
-                    <p className="text-[10px] text-ink-faint text-ink-faint mt-1">
-                      Nilai lama tidak pernah dikirim ke browser, jadi kolom ini selalu kosong saat dibuka.
-                    </p>
-                  </div>
-
-                  <div>
-                    <label className="text-[11px] font-medium text-ink-soft text-ink-muted block mb-1">
-                      Domain Google yang Diizinkan
-                    </label>
-                    <input
-                      type="text"
-                      value={form.googleAllowedDomains}
-                      onChange={(e) => setForm({ ...form, googleAllowedDomains: e.target.value })}
-                      disabled={!isAdmin}
-                      placeholder="perusahaan.com, tim.co.id"
-                      className={fieldClass}
-                    />
-                  </div>
-
-                  {origin && (
-                    <div className="p-3 bg-surface bg-surface rounded-lg border border-line border-line space-y-2 text-[11px]">
-                      <span className="text-[10px] font-mono uppercase text-ink-muted font-bold block">
-                        Nilai untuk Google Cloud Console
-                      </span>
-
-                      <div>
-                        <span className="text-ink-muted text-ink-muted text-[10px] block">
-                          Authorized JavaScript origins:
-                        </span>
-                        <div className="flex items-center justify-between bg-shell bg-surface px-2.5 py-1 rounded border border-line border-line font-mono text-[10px] text-ink text-ink-soft mt-0.5">
-                          <span className="truncate">{origin}</span>
-                          <button
-                            type="button"
-                            onClick={() => copyToClipboard(origin, 'origin')}
-                            className="text-ink-faint hover:text-ink-soft dark:hover:text-ink ml-2 shrink-0"
-                          >
-                            {copiedField === 'origin' ? (
-                              <Check className="w-3 h-3 text-brand-deep" />
-                            ) : (
-                              <Copy className="w-3 h-3" />
-                            )}
-                          </button>
-                        </div>
+            <span className="text-[11px] font-medium text-ink-muted flex items-center gap-1.5 mb-1.5">
+              <Smartphone className="w-3.5 h-3.5" /> Sesi WhatsApp
+            </span>
+            {sessions.length === 0 ? (
+              <p className="text-xs text-ink-faint">Belum ada sesi. Hubungkan nomor lewat panel wa-api.</p>
+            ) : (
+              <ul className="divide-y divide-line border border-line rounded-lg">
+                {sessions.map((s) => {
+                  const st = labelSesi(s.status);
+                  return (
+                    <li key={s.id} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
+                      <div className="min-w-0">
+                        <span className="block font-medium text-ink truncate">{s.name || s.id}</span>
+                        <span className="block font-mono text-[10px] text-ink-faint truncate">{s.phone || s.id}</span>
                       </div>
-
-                      <div>
-                        <span className="text-ink-muted text-ink-muted text-[10px] block">
-                          Authorized redirect URIs:
-                        </span>
-                        <div className="flex items-center justify-between bg-shell bg-surface px-2.5 py-1 rounded border border-line border-line font-mono text-[10px] text-ink text-ink-soft mt-0.5">
-                          <span className="truncate">{`${origin}/auth/google/callback`}</span>
-                          <button
-                            type="button"
-                            onClick={() => copyToClipboard(`${origin}/auth/google/callback`, 'callback')}
-                            className="text-ink-faint hover:text-ink-soft dark:hover:text-ink ml-2 shrink-0"
-                          >
-                            {copiedField === 'callback' ? (
-                              <Check className="w-3 h-3 text-brand-deep" />
-                            ) : (
-                              <Copy className="w-3 h-3" />
-                            )}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              <div className="flex items-start gap-2 pt-1 text-[11px] text-ink-muted text-ink-muted">
-                <Info className="w-3.5 h-3.5 shrink-0 mt-px" />
-                <span>Callback Google pada dashboard ini belum punya rute; alur SSO dijalankan dari panel wa-api.</span>
-              </div>
-            </div>
+                      <span className={`shrink-0 text-[10px] px-2 py-0.5 rounded border ${st.tone}`}>{st.label}</span>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
           </div>
-        </div>
+        </section>
+
+        {/* Integrasi */}
+        <section className="border border-line rounded-lg p-5 bg-surface space-y-4 lg:col-span-2">
+          <div className="flex items-center gap-2">
+            <Webhook className="w-4 h-4 text-brand-deep" />
+            <h2 className="text-sm font-bold text-ink dark:text-white">Alamat yang didaftarkan di wa-api</h2>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <BarisSalin
+              label="URL dashboard (link peluncuran)"
+              value={origin}
+              hint="Isi ke “URL Dashboard Blast” di Pengaturan panel wa-api, supaya tombol Blast App membuka dashboard ini."
+              copied={copiedField === 'origin'}
+              onCopy={() => salin(origin, 'origin')}
+            />
+            <BarisSalin
+              label="URL webhook"
+              value={webhookUrl}
+              hint="Daftarkan di menu Webhook panel wa-api dengan event message.received dan message.status, lalu salin secret-nya ke WA_WEBHOOK_SECRET di .env dashboard. Dipakai untuk Reverse OTP dan statistik broadcast."
+              copied={copiedField === 'webhook'}
+              onCopy={() => salin(webhookUrl, 'webhook')}
+            />
+          </div>
+
+          <p className="text-[11px] text-ink-muted">
+            Media template disimpan di server dashboard dan diunduh wa-api dari alamat dashboard (APP_URL). Pastikan
+            server wa-api bisa menjangkau alamat itu.
+          </p>
+        </section>
       </div>
-
-      {isAdmin && (
-        <div className="flex items-center justify-between gap-3 pt-1">
-          <div className="flex items-center gap-2 text-[11px] text-ink-muted text-ink-muted">
-            <Key className="w-3.5 h-3.5" />
-            <span>Perubahan disimpan ke wa-api dan langsung dipakai panel serta dashboard.</span>
-          </div>
-          <Button variant="default" size="sm" onClick={handleSave} disabled={saving || loading}>
-            {saving ? 'Menyimpan...' : 'Simpan Semua Konfigurasi'}
-          </Button>
-        </div>
-      )}
     </div>
   );
 }
