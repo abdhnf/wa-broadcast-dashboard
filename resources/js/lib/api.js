@@ -365,9 +365,39 @@ export function sendMedia({ sessionId, to, mediaType, mediaUrl, mediaBase64, med
   return apiFetch('/messages/send-media', { method: 'POST', body });
 }
 
+/**
+ * Kirim ulang pesan yang gagal atau dibatalkan.
+ *
+ * wa-api menolak (400) pesan yang masih antre atau sudah terkirim, supaya satu
+ * nomor tidak menerima pesan yang sama dua kali.
+ */
 export function retryMessage(messageId) {
-  return apiFetch(`/messages/${messageId}/retry`, {
+  return apiFetch(`/messages/${encodeURIComponent(messageId)}/retry`, {
     method: 'POST',
+  });
+}
+
+/**
+ * Start satuan: kirim satu pesan yang masih antre (`queued`/`pending`) sekarang,
+ * walau sesi atau batch-nya dijeda. Pesan lain tetap tertahan; guard anti-ban
+ * dan jeda aman (pacing) tetap berlaku.
+ *
+ * Balasan: `{ success, message, antreanDijeda }`.
+ */
+export function startMessage(messageId) {
+  return apiFetch(`/messages/${encodeURIComponent(messageId)}/start`, {
+    method: 'POST',
+  });
+}
+
+/**
+ * Stop satuan: batalkan satu pesan yang belum keluar ke WhatsApp
+ * (`queued`/`pending`/`pacing`). Pesan yang dibatalkan bisa di-Retry.
+ */
+export function cancelMessage(messageId, reason) {
+  return apiFetch(`/messages/${encodeURIComponent(messageId)}/cancel`, {
+    method: 'POST',
+    body: reason ? { reason } : {},
   });
 }
 
