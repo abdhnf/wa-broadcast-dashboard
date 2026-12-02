@@ -264,9 +264,20 @@ Dashboard menggunakan sistem autentikasi aman tanpa pendaftaran publik terbuka:
   - Jeda/Lanjutkan/Stop per broadcast (`/batches/:id/*`) dan Start/Stop per nomor.
     Jeda level sesi hanya bisa dilanjutkan dari dashboard bila dipasang operator
     (`pauseSource: manual`); jeda dari guard anti-ban dibiarkan.
-  - Centang **"Semua penerima sudah setuju menerima pesan dari kami"** per
-    broadcast diteruskan ke wa-api (`optIn` pada send-bulk). Tanpa centang,
-    preset Broadcast membatasi penerima baru lebih ketat (80/hari); sisanya tetap antre.
+  - Centang **"Penerima sudah mengenal nomor pengirim ini"** per broadcast
+    diteruskan ke wa-api (`optIn` pada send-bulk). Penerima yang belum dikenal
+    wa-api lalu diperlakukan sesuai setelan sesi `kontakDitandai`, yang bisa dipilih
+    langsung di wizard dan di kartu **Penerima baru hari ini**:
+    **Dilonggarkan 3×** (bawaan, kuota penerima baru ×3) atau **Ikut batas umum sesi**
+    (tanpa kuota penerima baru). Kelonggaran dicabut 24 jam setelah sanksi 463/475.
+  - Penerima yang **sudah dikenal** nomor pengirim (pernah chat, atau punya token
+    kontak tepercaya WhatsApp) tidak memakai kuota penerima baru, dicentang atau
+    tidak. Langkah 3 wizard menampilkan "X dikenal · Y baru" untuk sesi terpilih,
+    kuota yang berlaku, dan perkiraan berapa hari penerima baru habis
+    (`POST /sessions/:id/kontak-dikenal`, wa-api).
+  - Halaman **Kontak** punya pilihan "Dikenal oleh <nomor pengirim>": badge
+    Dikenal/Baru per kontak dan saringan Dikenal/Belum dikenal. Status ini milik
+    nomor pengirim, jadi tidak disimpan di data kontak.
   - Tabel menampilkan hitung mundur jeda per pesan (`pacingSince` + `jitterDelayMs`,
     dihitung dengan jam server dari `serverNow`). Polling: 2,5 detik selama ada
     pesan yang jeda/dikirim, 5 detik normal, 15 detik saat dijeda, dan berhenti
@@ -283,7 +294,8 @@ Dashboard menggunakan sistem autentikasi aman tanpa pendaftaran publik terbuka:
   - Preset diatur di wa-api; dashboard hanya memilihnya. Nilai saat ini (wa-api 50c1e13):
     - **Strict**: jeda 20-60 detik, 200 pesan & 20 penerima baru per hari, kirim 08.00-20.00.
     - **Balanced**: jeda 10-30 detik, 600 pesan & 80 penerima baru per hari, kirim 07.00-21.00.
-    - **Broadcast**: jeda 15-45 detik, 800 pesan & 200 penerima baru per hari (80 tanpa opt-in), kirim 07.00-21.00.
+    - **Broadcast**: jeda 15-45 detik, 800 pesan & 80 penerima baru per hari, kirim 07.00-21.00.
+    - Broadcast bertanda "penerima sudah mengenal": kuota penerima baru ×3 atau ikut batas umum (setelan sesi).
   - Panel **Aturan anti-ban** di tampilan antrean (dari
     `GET /sessions/:id/antiban/settings`, wa-api ≥ 566e1ad): jam kirim, pesan
     terkirim hari ini/jam ini, penerima baru hari ini, dan pemanasan nomor, supaya

@@ -487,8 +487,9 @@ export function sendBulk({ sessionId, recipients, text, priority = 'normal' }) {
  */
 export function sendBulkMessages({ sessionId, batchId, optIn = false, messages }) {
   // wa-api selalu memasukkan send-bulk ke antrean normal (priority diabaikan).
-  // `optIn` = penerima sudah memberi izin; tanpa itu preset broadcast memakai
-  // anggaran kontak baru yang lebih kecil.
+  // `optIn` = "penerima sudah mengenal nomor ini". Penerima yang belum dikenal
+  // wa-api lalu diperlakukan sesuai setelan sesi `kontakDitandai`: kuota kontak
+  // baru ×3 (`longgar`) atau tanpa kuota kontak baru (`batasUmum`).
   const body = {
     sessionId: sessionId || 'auto',
     optIn: optIn === true,
@@ -566,15 +567,47 @@ export function fetchAntiBanSettings(sessionId, { signal } = {}) {
 }
 
 /**
- * Ubah sebagian setelan anti-ban: `{ preset?, jamKirim? }`. `jamKirim` berisi
- * `bypass`, `jendela` ({ mulai, selesai } atau null = ikut preset),
- * `pesanSatuanIkut`, `batasPesanSatuanPerJam`. Preset `custom`/`config` khusus admin.
+ * Ubah sebagian setelan anti-ban: `{ preset?, jamKirim?, kontakDitandai? }`.
+ * `jamKirim` berisi `bypass`, `jendela` ({ mulai, selesai } atau null = ikut
+ * preset), `pesanSatuanIkut`, `batasPesanSatuanPerJam`. `kontakDitandai`:
+ * 'longgar' | 'batasUmum' (perlakuan broadcast bertanda "penerima sudah
+ * mengenal"). Preset `custom`/`config` khusus admin.
  */
 export function updateAntiBanSettings(sessionId, patch) {
   return apiFetch(`/sessions/${encodeURIComponent(sessionId)}/antiban/settings`, {
     method: 'PATCH',
     body: patch,
   });
+}
+
+/**
+ * Status "dikenal" sejumlah nomor bagi satu sesi (wa-api, maks 1000 per
+ * panggilan): `sumber` 'inbox' (pernah mengirim pesan ke sesi ini),
+ * 'tctoken' (punya token kontak tepercaya WhatsApp) atau null (kontak baru).
+ * Status ini milik NOMOR PENGIRIM: kontak yang dikenal sesi A belum tentu
+ * dikenal sesi B. Daftar panjang dipecah per 1000 dan hasilnya digabung.
+ */
+export async function checkKnownContacts(sessionId, phones, { signal } = {}) {
+  const unik = [...new Set((phones || []).map((p) => normalizePhone(p)).filter(Boolean))];
+  const hasil = [];
+  let tokenDiperiksa = true;
+  for (let i = 0; i < unik.length; i += 1000) {
+    const res = await apiFetch(`/sessions/${encodeURIComponent(sessionId)}/kontak-dikenal`, {
+      method: 'POST',
+      body: { nomor: unik.slice(i, i + 1000) },
+      signal,
+    });
+    hasil.push(...(res?.hasil || []));
+    if (res && res.tokenDiperiksa === false) tokenDiperiksa = false;
+  }
+  const ringkasan = {
+    total: hasil.length,
+    dikenal: hasil.filter((h) => h.dikenal).length,
+    inbox: hasil.filter((h) => h.sumber === 'inbox').length,
+    tctoken: hasil.filter((h) => h.sumber === 'tctoken').length,
+    baru: hasil.filter((h) => !h.dikenal).length,
+  };
+  return { tokenDiperiksa, ringkasan, hasil };
 }
 
 export function updateAntiBanPreset(sessionId, preset) {

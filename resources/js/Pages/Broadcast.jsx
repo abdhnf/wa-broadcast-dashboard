@@ -71,6 +71,7 @@ import {
   sendMedia,
   sendText,
   sendBulkMessages,
+  checkKnownContacts,
 } from '../lib/api';
 import { renderMessage } from '../lib/utils';
 import { PHONE_ERROR_MESSAGE, isValidPhone, normalizePhone, toPhoneInput } from '../lib/phone';
@@ -215,6 +216,79 @@ function TombolAksi({ label, onClick, disabled, sibuk, ikon: Ikon, nada, putar }
 }
 
 /** Satu kartu di panel "Aturan anti-ban" tampilan antrean. */
+/**
+ * Ringkasan penerima dikenal vs baru di pratinjau wizard, plus kuota penerima
+ * baru yang berlaku untuk broadcast ini dan perkiraan berapa hari habis.
+ *
+ * Kuota yang berlaku:
+ * - tidak dicentang: kuota penerima baru sesi;
+ * - dicentang & kelonggaran aktif: ×kali (`longgar`) atau tanpa kuota (`batasUmum`);
+ * - dicentang tetapi kelonggaran dicabut (463/475, rasio balasan rendah): kuota biasa.
+ * Pemakaian hari ini (semua broadcast sesi itu) mengurangi sisa kuota.
+ */
+function RingkasanPenerimaDikenal({ pratinjau, autoRotate, optIn, targetCount }) {
+  if (targetCount === 0) return null;
+  const bungkus = (isi) => (
+    <div className="p-2 rounded-lg bg-surface border border-line text-[11px]">
+      <span className="text-ink-muted block text-[10px]">Status penerima</span>
+      {isi}
+    </div>
+  );
+  if (autoRotate) {
+    return bungkus(
+      <span className="text-ink-faint text-[10px] block">
+        Auto-Rotate: status dikenal milik tiap nomor pengirim, jadi dicek per sesi saat dikirim. Pilih satu sesi untuk melihat
+        perkiraan penerima baru.
+      </span>
+    );
+  }
+  if (pratinjau.status === 'memuat' || pratinjau.status === 'idle') {
+    return bungkus(<span className="text-ink-faint text-[10px] block">Memeriksa penerima…</span>);
+  }
+  if (pratinjau.status === 'gagal') {
+    return bungkus(<span className="text-honey text-[10px] block">Tidak bisa memeriksa penerima: {pratinjau.pesan}</span>);
+  }
+  const r = pratinjau.ringkasan || { dikenal: 0, inbox: 0, tctoken: 0, baru: 0 };
+  const kb = pratinjau.antiban?.kontakBaru || {};
+  const kd = pratinjau.antiban?.kontakDitandai || null;
+
+  let kuota = null; // { hari, jam } | null = tanpa kuota penerima baru
+  let sumberKuota = '';
+  if (kb.enabled === false) {
+    sumberKuota = 'kuota penerima baru tidak aktif';
+  } else if (optIn && kd?.kelonggaranAktif && kd.mode === 'batasUmum') {
+    sumberKuota = 'ditandai, ikut batas umum sesi';
+  } else if (optIn && kd?.kelonggaranAktif) {
+    kuota = { hari: kd.kuotaHari ?? 0, jam: kd.kuotaJam ?? 0 };
+    sumberKuota = `ditandai, kuota ${kd.kali}×`;
+  } else {
+    kuota = { hari: kb.kuotaHari ?? 0, jam: kb.kuotaJam ?? 0 };
+    sumberKuota = optIn && kd && !kd.kelonggaranAktif ? `kelonggaran dicabut: ${kd.alasanDicabut}` : 'kuota penerima baru biasa';
+  }
+
+  let perkiraan = null;
+  if (r.baru > 0 && kuota) {
+    const sisa = Math.max(0, kuota.hari - (kb.terpakaiHari ?? 0));
+    if (kuota.hari <= 0) perkiraan = 'Penerima baru sedang tidak diizinkan; pesan ke mereka tertahan.';
+    else if (r.baru <= sisa) perkiraan = `Semua penerima baru muat di sisa kuota hari ini (${sisa}).`;
+    else perkiraan = `Sisa kuota hari ini ${sisa}; penerima baru habis ±${1 + Math.ceil((r.baru - sisa) / kuota.hari)} hari.`;
+  }
+
+  return bungkus(
+    <>
+      <span className="font-semibold text-ink block">
+        {r.dikenal} dikenal · <span className={r.baru > 0 ? 'text-honey' : ''}>{r.baru} baru</span>
+      </span>
+      <span className="text-ink-faint text-[10px] block mt-0.5">
+        Dikenal: {r.inbox} pernah chat, {r.tctoken} dikenal WhatsApp (token). Penerima baru: {sumberKuota}
+        {kuota ? ` (${kuota.hari}/hari, ${kuota.jam}/jam)` : ''}.
+        {perkiraan ? ` ${perkiraan}` : ''}
+        {pratinjau.tokenDiperiksa === false ? ' Sesi tidak aktif, jadi token belum bisa dicek; penerima dikenal mungkin lebih banyak.' : ''}
+      </span>
+    </>
+  );
+}
+
 function KartuAturan({ judul, nilai, catatan, peringatan, children }) {
   return (
     <div className={`rounded-lg border p-2.5 min-w-0 ${peringatan ? 'border-honey-line bg-honey-wash' : 'border-line bg-surface'}`}>
@@ -462,9 +536,20 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
   const [manualMessage, setManualMessage] = useState('');
   const manualTextareaRef = useRef(null);
   const [selectedSessionId, setSelectedSessionId] = useState('auto_rotate'); // Default: Auto Rotate
-  // Penerima sudah setuju dihubungi (opt-in). Diteruskan ke send-bulk sebagai `optIn`;
-  // tanpa itu preset broadcast wa-api memakai anggaran kontak baru yang lebih kecil.
+  // "Penerima sudah mengenal nomor pengirim". Diteruskan ke send-bulk sebagai
+  // `optIn`; penerima yang belum dikenal wa-api lalu diperlakukan sesuai setelan
+  // sesi `kontakDitandai` (kuota kontak baru ×3, atau ikut batas umum).
   const [campaignOptIn, setCampaignOptIn] = useState(false);
+  /**
+   * Pratinjau wizard untuk sesi pengirim terpilih: berapa penerima yang sudah
+   * dikenal (pernah chat / punya token kontak tepercaya WhatsApp) dan setelan
+   * anti-ban sesi itu. Status dikenal milik NOMOR PENGIRIM, jadi tidak dihitung
+   * untuk Auto-Rotate.
+   */
+  const [kenalPreview, setKenalPreview] = useState({ status: 'idle' });
+  const [savingKontakDitandai, setSavingKontakDitandai] = useState(false);
+  // Dinaikkan untuk memuat ulang pratinjau setelah setelan sesi berubah.
+  const [kenalVersi, setKenalVersi] = useState(0);
   const [formError, setFormError] = useState('');
   const [creating, setCreating] = useState(false);
 
@@ -653,6 +738,47 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     }
   };
 
+  /**
+   * Ubah perlakuan broadcast bertanda "penerima sudah mengenal" untuk sesi
+   * sasaran: sesi terpilih di wizard, sesi target antrean, atau seluruh pool
+   * Auto-Rotate yang terhubung.
+   */
+  const handleChangeKontakDitandai = async (mode, sesiId) => {
+    const sasaran = sesiId
+      ? (sessions || []).filter((s) => s.id === sesiId)
+      : sesiSasaranAntiban();
+    if (sasaran.length === 0) {
+      setAntibanFeedback({ type: 'error', text: 'Tidak ada sesi WhatsApp yang sedang terhubung.' });
+      return;
+    }
+    // Tampilkan pilihan baru seketika; dikembalikan bila penyimpanan gagal.
+    const pasangMode = (m) => {
+      const ganti = (info) => (info?.kontakDitandai ? { ...info, kontakDitandai: { ...info.kontakDitandai, mode: m } } : info);
+      setKenalPreview((p) => (p.antiban ? { ...p, antiban: ganti(p.antiban) } : p));
+      setAntibanInfo((info) => ganti(info));
+    };
+    const modeSebelum = (sesiId ? kenalPreview.antiban?.kontakDitandai?.mode : antibanInfo?.kontakDitandai?.mode) || 'longgar';
+    pasangMode(mode);
+    setSavingKontakDitandai(true);
+    setAntibanFeedback(null);
+    try {
+      await Promise.all(sasaran.map((s) => updateAntiBanSettings(s.id, { kontakDitandai: mode })));
+      const label = mode === 'batasUmum' ? 'ikut batas umum sesi' : 'dilonggarkan 3× kuota penerima baru';
+      setAntibanFeedback({
+        type: 'success',
+        text: `Broadcast bertanda kini ${label} (${sasaran.length > 1 ? `${sasaran.length} sesi Auto-Rotate` : sasaran[0].name}).`,
+      });
+      setTimeout(() => setAntibanFeedback(null), 5000);
+      setKenalVersi((v) => v + 1);
+      await loadAntibanStatus();
+    } catch (err) {
+      pasangMode(modeSebelum);
+      setAntibanFeedback({ type: 'error', text: `Gagal mengubah setelan: ${err?.message || 'Error'}` });
+    } finally {
+      setSavingKontakDitandai(false);
+    }
+  };
+
   // Resolusi nama sesi WhatsApp agar selalu ramah manusia (bukan ID teknis sess-xxx)
   const resolveSessionName = useCallback(
     (raw) => {
@@ -750,6 +876,34 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
       return selectedTags.some((st) => cTags.includes(st.toLowerCase()));
     });
   }, [targetType, selectedGroup, selectedTags, tagSelectionType, tagMatchMode, contacts, groupMembers]);
+
+  // Pratinjau penerima dikenal/baru untuk sesi pengirim terpilih (langkah 3).
+  useEffect(() => {
+    if (!isWizardOpen || wizardStep !== 3) return undefined;
+    const phones = resolvedTargetMembers.map((c) => c.phone).filter(Boolean);
+    if (selectedSessionId === 'auto_rotate' || !selectedSessionId || phones.length === 0) {
+      setKenalPreview({ status: 'idle' });
+      return undefined;
+    }
+    const ctrl = new AbortController();
+    setKenalPreview((p) => ({ ...p, status: 'memuat' }));
+    const timer = setTimeout(async () => {
+      try {
+        const [kenal, antiban] = await Promise.all([
+          checkKnownContacts(selectedSessionId, phones, { signal: ctrl.signal }),
+          fetchAntiBanSettings(selectedSessionId, { signal: ctrl.signal }),
+        ]);
+        setKenalPreview({ status: 'siap', ringkasan: kenal.ringkasan, tokenDiperiksa: kenal.tokenDiperiksa, antiban });
+      } catch (err) {
+        if (err?.name === 'AbortError' || ctrl.signal.aborted) return;
+        setKenalPreview({ status: 'gagal', pesan: err?.message || 'Gagal memeriksa penerima' });
+      }
+    }, 400);
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [isWizardOpen, wizardStep, selectedSessionId, resolvedTargetMembers, kenalVersi]);
 
   useEffect(() => {
     if (!launchGroup) return;
@@ -2341,8 +2495,8 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                       <div className="flex items-center gap-1.5">
                         <span>{camp.name}</span>
                         {camp.optIn && (
-                          <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-semibold bg-brand-wash text-brand-deep border border-brand-line" title="Semua penerima sudah setuju menerima pesan (batas penerima baru per hari lebih longgar)">
-                            Penerima setuju
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-semibold bg-brand-wash text-brand-deep border border-brand-line" title="Ditandai: penerima sudah mengenal nomor pengirim (kuota penerima baru dilonggarkan sesuai setelan sesi)">
+                            Penerima mengenal
                           </span>
                         )}
                       </div>
@@ -2760,7 +2914,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
             const warmupAktif = wu.phase === 'warming' && wu.todayLimit > 0;
             const warmupHabis = warmupAktif && wu.todaySent >= wu.todayLimit;
             const tertahan = jamTutup || kbHabis || kbStop || hariHabis || jamHabis || warmupHabis;
-            const batasTanpaSetuju = kb.batasTanpaOptIn?.maxPerHari;
+            const kd = antibanInfo.kontakDitandai || null;
 
             return (
               <section className="bg-surface-alt/40 rounded-xl border border-line p-3 space-y-2.5" aria-label="Aturan anti-ban">
@@ -2838,11 +2992,31 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                       catatan={
                         kbStop
                           ? `Dihentikan sampai ${kbStop} karena banyak penerima memblokir.`
-                          : batasTanpaSetuju && !selectedCampaign?.optIn
-                          ? `Broadcast ini maks. ${batasTanpaSetuju}/hari karena penerimanya belum ditandai setuju.`
-                          : 'Nomor yang belum pernah chat dengan sesi ini. Balasan mengembalikan kuota.'
+                          : selectedCampaign?.optIn && kd
+                          ? !kd.kelonggaranAktif
+                            ? `Broadcast ini bertanda, tetapi kelonggaran dicabut: ${kd.alasanDicabut || 'sanksi WhatsApp'}.`
+                            : kd.mode === 'batasUmum'
+                            ? 'Broadcast ini bertanda: tidak memakai kuota penerima baru, hanya batas kirim.'
+                            : `Broadcast ini bertanda: kuota penerima baru ${kd.kali}× (${kd.kuotaHari ?? '-'}/hari).`
+                          : 'Nomor yang belum pernah chat dan tidak punya token kontak tepercaya WhatsApp. Balasan mengembalikan kuota.'
                       }
-                    />
+                    >
+                      {kd && antibanInfo.izin?.ubahKontakDitandai !== false && (
+                        <label className="mt-1.5 flex items-center gap-1.5 text-[10px] text-ink-muted">
+                          <span className="shrink-0">Bertanda:</span>
+                          <select
+                            value={kd.mode}
+                            disabled={savingKontakDitandai}
+                            onChange={(e) => void handleChangeKontakDitandai(e.target.value)}
+                            className="min-w-0 flex-1 rounded border border-line bg-surface px-1 py-0.5 text-[10px] text-ink"
+                            aria-label="Perlakuan broadcast bertanda penerima sudah mengenal"
+                          >
+                            <option value="longgar">Dilonggarkan {kd.kali}×</option>
+                            <option value="batasUmum">Ikut batas umum</option>
+                          </select>
+                        </label>
+                      )}
+                    </KartuAturan>
                   ) : (
                     <KartuAturan judul="Penerima baru hari ini" nilai="Tanpa batas" catatan="Kuota kontak baru tidak aktif." />
                   )}
@@ -3881,32 +4055,83 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                   </div>
                 </div>
 
-                {/* Izin penerima (opt-in). Prioritas antrean sengaja tidak ada lagi:
-                    wa-api selalu memasukkan pesan broadcast ke antrean normal supaya
-                    tidak melewati guard anti-ban. */}
-                <label className="flex items-start gap-2.5 p-2.5 rounded-lg border border-line bg-surface cursor-pointer hover:border-line-strong">
-                  <input
-                    type="checkbox"
-                    checked={campaignOptIn}
-                    onChange={(e) => setCampaignOptIn(e.target.checked)}
-                    className="mt-0.5 accent-brand"
-                  />
-                  <span className="text-[11px] text-ink">
-                    <span className="font-semibold block">Semua penerima sudah setuju menerima pesan dari kami</span>
-                    <span className="text-[10px] text-ink-muted leading-snug block mt-0.5">
-                      Contoh: mahasiswa atau pelanggan yang mendaftar sendiri, atau yang pernah chat lebih dulu. Jangan
-                      dicentang untuk nomor dari daftar beli, hasil scrape, atau sumber yang tidak jelas.
-                      {(() => {
-                        const pr = antibanInfo?.presets?.find((x) => x.id === activeAntibanPreset);
-                        const tanpa = pr?.kontakBaruTanpaOptIn?.maxPerHari;
-                        const penuh = pr?.kontakBaruPerHari;
-                        return tanpa && penuh && tanpa < penuh
-                          ? ` Bila dicentang, batas penerima baru naik dari ${tanpa} ke ${penuh} per hari; sisanya tetap antre dan dikirim hari berikutnya.`
-                          : ' Tanpa centang, batas penerima baru per hari lebih ketat; sisanya tetap antre dan dikirim hari berikutnya.';
-                      })()}
+                {/* Tanda "penerima sudah mengenal" (optIn). Prioritas antrean sengaja
+                    tidak ada: wa-api selalu memasukkan broadcast ke antrean normal
+                    supaya tidak melewati guard anti-ban. */}
+                <div className="rounded-lg border border-line bg-surface p-2.5 space-y-2">
+                  <label className="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={campaignOptIn}
+                      onChange={(e) => setCampaignOptIn(e.target.checked)}
+                      className="mt-0.5 accent-brand"
+                    />
+                    <span className="text-[11px] text-ink">
+                      <span className="font-semibold block">Penerima sudah mengenal nomor pengirim ini</span>
+                      <span className="text-[10px] text-ink-muted leading-snug block mt-0.5">
+                        Contoh: mahasiswa, pegawai, atau pelanggan yang menunggu pesan ini. Jangan dicentang untuk nomor dari
+                        daftar beli, hasil scrape, atau sumber yang tidak jelas. Penerima yang pernah chat atau dikenal WhatsApp
+                        (token kontak tepercaya) tidak memakai kuota penerima baru, dicentang atau tidak.
+                      </span>
                     </span>
-                  </span>
-                </label>
+                  </label>
+                  {campaignOptIn && (() => {
+                    const kd = (selectedSessionId !== 'auto_rotate' ? kenalPreview.antiban?.kontakDitandai : null) || antibanInfo?.kontakDitandai;
+                    const mode = kd?.mode || 'longgar';
+                    const kali = kd?.kali || 3;
+                    const opsi = [
+                      {
+                        id: 'longgar',
+                        label: `Dilonggarkan ${kali}×`,
+                        ket: `Penerima yang belum dikenal boleh dikirimi ${kali}× kuota penerima baru. Kalau tanda keliru, kerusakan tetap terbatas.`,
+                      },
+                      {
+                        id: 'batasUmum',
+                        label: 'Ikut batas umum sesi',
+                        ket: 'Tanpa kuota penerima baru, hanya batas kirim per jam/hari. Paling cepat; risiko pembatasan atau blokir ditanggung yang mencentang.',
+                      },
+                    ];
+                    return (
+                      <fieldset className="pl-6 space-y-1.5" disabled={savingKontakDitandai}>
+                        <legend className="text-[10px] font-medium text-ink-muted mb-1">
+                          Perlakuan untuk penerima yang belum dikenal{' '}
+                          ({selectedSessionId === 'auto_rotate' ? 'diterapkan ke seluruh pool online' : 'diterapkan ke sesi terpilih'}):
+                        </legend>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {opsi.map((o) => (
+                            <label
+                              key={o.id}
+                              className={`flex items-start gap-2 rounded-md border p-2 cursor-pointer text-[10px] leading-snug ${
+                                mode === o.id ? 'border-brand bg-brand-wash/60' : 'border-line hover:border-line-strong'
+                              }`}
+                            >
+                              <input
+                                type="radio"
+                                name="wizard-kontak-ditandai"
+                                checked={mode === o.id}
+                                onChange={() => void handleChangeKontakDitandai(o.id, selectedSessionId !== 'auto_rotate' ? selectedSessionId : undefined)}
+                                className="mt-0.5 accent-brand"
+                              />
+                              <span>
+                                <span className="font-semibold text-ink block text-[11px]">{o.label}</span>
+                                <span className="text-ink-muted">{o.ket}</span>
+                              </span>
+                            </label>
+                          ))}
+                        </div>
+                        {kd && kd.kelonggaranAktif === false && (
+                          <p className="text-[10px] text-honey flex items-start gap-1">
+                            <AlertCircle className="w-3 h-3 shrink-0 mt-px" />
+                            <span>
+                              Kelonggaran sedang dicabut: {kd.alasanDicabut}. Sementara ini penerima yang belum dikenal memakai
+                              kuota penerima baru biasa.
+                            </span>
+                          </p>
+                        )}
+                      </fieldset>
+                    );
+                  })()}
+                </div>
 
                 {/* Ringkasan Konfirmasi Pre-Flight & Estimasi Selesai */}
                 {(() => {
@@ -3954,6 +4179,13 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                           </span>
                         </div>
                       </div>
+
+                      <RingkasanPenerimaDikenal
+                        pratinjau={kenalPreview}
+                        autoRotate={selectedSessionId === 'auto_rotate'}
+                        optIn={campaignOptIn}
+                        targetCount={targetCount}
+                      />
 
                       <div className="text-[10px] text-ink-muted flex items-start gap-1.5 pt-1">
                         <Info className="w-3.5 h-3.5 text-brand shrink-0 mt-px" />

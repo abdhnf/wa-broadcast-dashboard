@@ -9,6 +9,31 @@ dicatat di sini karena berdampak langsung ke broadcast yang sedang berjalan.
 
 ---
 
+## [Unreleased] — Penerima dikenal & broadcast bertanda
+
+Butuh wa-api dengan endpoint `POST /sessions/:id/kontak-dikenal` dan setelan
+`kontakDitandai` (perubahan wa-api di working tree, 2 Des 2026).
+
+### Changed
+
+- Centang opt-in kini **"Penerima sudah mengenal nomor pengirim ini"** (field `opt_in`
+  tetap; tidak perlu migrasi). Saat dicentang, wizard menampilkan pilihan perlakuan
+  penerima yang belum dikenal: **Dilonggarkan 3×** atau **Ikut batas umum sesi**, dengan
+  keterangan masing-masing; diterapkan ke sesi terpilih atau seluruh pool Auto-Rotate.
+- Kartu **Penerima baru hari ini** menjelaskan kuota yang berlaku untuk broadcast
+  bertanda (termasuk bila kelonggaran dicabut setelah 463/475) dan bisa mengganti mode.
+- Badge kampanye "Penerima setuju" menjadi "Penerima mengenal".
+
+### Added
+
+- Langkah 3 wizard: ringkasan **"X dikenal · Y baru"** untuk sesi terpilih (dikenal =
+  pernah chat atau punya token kontak tepercaya WhatsApp), kuota penerima baru yang
+  berlaku, dan perkiraan berapa hari penerima baru habis. Untuk Auto-Rotate ditampilkan
+  catatan bahwa status dikenal dicek per sesi saat dikirim.
+- Halaman Kontak: pilihan **"Dikenal oleh <nomor pengirim>"** dengan badge Dikenal/Baru
+  per kontak dan saringan Dikenal/Belum dikenal.
+- `lib/api.js`: `checkKnownContacts(sessionId, phones)` (dipecah per 1000 nomor).
+
 ## [Unreleased] — Alur masuk & sesi login
 
 Hasil audit dari sesi wa-api. Butuh wa-api dengan PIN brute-force guard dan kuota
