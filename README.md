@@ -256,6 +256,16 @@ Dashboard menggunakan sistem autentikasi aman tanpa pendaftaran publik terbuka:
 
 ## 3. Fitur Utama
 
+- 📊 **Dashboard (Overview)**:
+  - Panel **Perlu perhatian**: nomor terputus/berisiko tinggi, kuota hampir habis,
+    tingkat gagal hari ini >10%, dan broadcast yang dijeda.
+  - Kinerja pengiriman 7/14/30 hari dibanding periode sebelumnya: pesan berhasil,
+    persentase sampai, dibaca, dan gagal; grafik pesan per hari, rincian status,
+    dan aktivitas 24 jam terakhir (`GET /messages/stats`, bucket per jam yang
+    dijumlah per hari lokal). Setiap grafik punya tombol "Lihat tabel".
+  - Daftar broadcast di Blast Engine memakai pagination (10/20/50 per halaman).
+  - Kuota pengiriman tampil di sidebar di atas info akun, di semua halaman.
+
 - 🔄 **Monitoring Antrean Terpadu (Unified Queue)**:
   - Menyatukan data antrean lokal broadcast (MariaDB) dan status live pesan dari gateway (Fastify) ke dalam 1 tabel progres real-time.
   - Status seluruh penerima dibaca dengan satu permintaan `GET /batches/:id/summary`
@@ -311,6 +321,8 @@ Dashboard menggunakan sistem autentikasi aman tanpa pendaftaran publik terbuka:
 - 👥 **CRM & Manajemen Audiens**:
   - Manajemen Kontak dengan dukungan variabel dinamis JSON (`nama`, `kota`, `tier`, `url`, dsb.).
   - Pengelompokan kontak ke dalam Segmen Audiens untuk target broadcast cepat.
+    Wizard broadcast bisa memilih **beberapa segmen sekaligus** (kolom
+    `wa_campaigns.target_groups`); kontak yang sama hanya masuk antrean sekali.
   - Pencarian kontak berbasis nomor/nama dan modal tambah nomor cepat.
 
 - 📝 **Template Pesan Dinamis & WhatsApp Formatting**:

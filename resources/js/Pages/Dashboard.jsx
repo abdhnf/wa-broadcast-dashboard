@@ -11,14 +11,19 @@ import {
   RefreshCw,
   AlertTriangle,
   Radio,
-  Timer,
-  BarChart3,
-  CircleSlash
+  CircleSlash,
+  CheckCheck,
+  Eye,
+  TrendingUp,
+  TrendingDown,
+  Info,
+  Megaphone,
 } from 'lucide-react';
 import { Button } from '../components/ui/Button';
 import { Badge } from '../components/ui/Badge';
 import { Progress } from '../components/ui/Progress';
 import { Switch } from '../components/ui/Switch';
+import { BarList, StackedColumns } from '../components/charts';
 import {
   ApiError,
   fetchAutoRotateSettings,
@@ -40,9 +45,27 @@ import {
 
 
 const POLL_INTERVAL_MS = 15000;
-// Jendela statistik: 7 hari ke belakang per jam (wa-api membatasi groupBy=hour
-// maksimal 31 hari). Cukup untuk "hari ini", grafik per jam, dan batch terbaru.
-const STATS_WINDOW_MS = 7 * 86_400_000;
+// Rentang statistik yang bisa dipilih. Data diambil per JAM (wa-api membatasi
+// groupBy=hour maksimal 31 hari) lalu dijumlah per hari lokal di browser,
+// karena bucket groupBy=day wa-api memakai hari UTC (07.00 WIB).
+const PILIHAN_RENTANG = [7, 14, 30];
+const STORAGE_RENTANG = 'wa_blast_dashboard_rentang';
+const DAY_MS = 86_400_000;
+
+const SERI_KIRIM = [
+  { key: 'ok', label: 'Berhasil', color: 'var(--color-chart-ok)' },
+  { key: 'fail', label: 'Gagal', color: 'var(--color-chart-fail)' },
+];
+
+const BULAN = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+const kunciHari = (d) => `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+const awalHari = (t) => {
+  const d = new Date(t);
+  d.setHours(0, 0, 0, 0);
+  return d;
+};
+const persen = (a, b) => (b > 0 ? (a / b) * 100 : null);
+const fmtPersen = (v) => (v === null ? '-' : `${v.toFixed(v >= 99.95 || v === 0 ? 0 : 1)}%`);
 
 const sumStatuses = (byStatus, keys) => keys.reduce((acc, k) => acc + (Number(byStatus?.[k]) || 0), 0);
 
@@ -56,12 +79,56 @@ function formatClock(iso) {
 }
 
 
+/** Perubahan relatif jumlah (%). null bila pembanding 0. */
+function deltaPersen(kini, lalu) {
+  if (lalu === null || lalu === undefined || lalu === 0) return null;
+  const v = ((kini - lalu) / lalu) * 100;
+  return { nilai: v, teks: `${v > 0 ? '+' : ''}${v.toFixed(Math.abs(v) < 10 ? 1 : 0)}%` };
+}
+
+/** Selisih dua persentase dalam poin. */
+function selisihPoin(kini, lalu) {
+  if (kini === null || lalu === null) return null;
+  const v = kini - lalu;
+  return { nilai: v, teks: `${v > 0 ? '+' : ''}${v.toFixed(1)} poin` };
+}
+
+function KpiTile({ icon: Icon, label, value, delta, naikBaik = true, catatan }) {
+  const datar = !delta || Math.abs(delta.nilai) < 0.05;
+  const baik = !datar && (delta.nilai > 0) === naikBaik;
+  const Panah = !datar && delta.nilai > 0 ? TrendingUp : TrendingDown;
+  return (
+    <div className="p-3 rounded-lg border border-line bg-surface-sunken">
+      <span className="text-[11px] font-medium text-ink-muted flex items-center gap-1.5">
+        <Icon className="w-3 h-3" /> {label}
+      </span>
+      <div className="flex items-baseline gap-2 mt-1 flex-wrap">
+        <span className="text-xl font-bold text-ink">{value}</span>
+        {delta && !datar && (
+          <span className={`inline-flex items-center gap-0.5 text-[10px] font-semibold ${baik ? 'text-leaf-deep' : 'text-clay-deep'}`}>
+            <Panah className="w-3 h-3" aria-hidden="true" />
+            {delta.teks}
+            <span className="sr-only">{baik ? '(membaik)' : '(memburuk)'} dibanding periode lalu</span>
+          </span>
+        )}
+      </div>
+      <div className="text-[10px] text-ink-faint mt-0.5">{catatan}</div>
+    </div>
+  );
+}
+
 export function DashboardPage({ onNavigate, campaigns = [] }) {
   const [sessions, setSessions] = useState([]);
   const [messages, setMessages] = useState([]);
   // Statistik dari `GET /messages/stats` (dihitung di SQL wa-api atas seluruh
   // pesan), bukan dari 50 pesan terakhir seperti sebelumnya.
   const [stats, setStats] = useState(null);
+  // Total periode sebelumnya (panjang sama) untuk perbandingan.
+  const [prevStats, setPrevStats] = useState(null);
+  const [rentang, setRentang] = useState(() => {
+    const v = typeof window !== 'undefined' ? Number(localStorage.getItem(STORAGE_RENTANG)) : 0;
+    return PILIHAN_RENTANG.includes(v) ? v : 7;
+  });
   const [usage, setUsage] = useState(null);
   const [autoRotateEnabled, setAutoRotateEnabled] = useState(false);
   const [rotateSaving, setRotateSaving] = useState(false);
@@ -103,23 +170,24 @@ export function DashboardPage({ onNavigate, campaigns = [] }) {
     setError('');
     try {
       const until = new Date();
-      const since = new Date(until.getTime() - STATS_WINDOW_MS);
-      const [sessionsRes, messagesRes, statsRes, usageRes, rotateRes] = await Promise.all([
+      // Mulai dari tengah malam lokal supaya hari pertama utuh.
+      const since = awalHari(until.getTime() - (rentang - 1) * DAY_MS);
+      const prevSince = new Date(since.getTime() - rentang * DAY_MS);
+      const scope = isAdmin && adminScope === 'all' ? 'all' : undefined;
+      const [sessionsRes, messagesRes, statsRes, prevRes, usageRes, rotateRes] = await Promise.all([
         fetchSessions(),
         // Hanya untuk log terbaru dan rata-rata jeda; field ringkas saja.
         fetchMessages('all', { limit: 50, lite: true }),
-        fetchMessageStats({
-          since: since.toISOString(),
-          until: until.toISOString(),
-          groupBy: 'hour',
-          scope: isAdmin && adminScope === 'all' ? 'all' : undefined,
-        }),
+        fetchMessageStats({ since: since.toISOString(), until: until.toISOString(), groupBy: 'hour', scope }),
+        // Perbandingan cukup totalnya; kegagalan di sini tidak menggagalkan halaman.
+        fetchMessageStats({ since: prevSince.toISOString(), until: since.toISOString(), groupBy: 'day', scope }).catch(() => null),
         fetchUsage(),
         fetchAutoRotateSettings(),
       ]);
       setSessions(sessionsRes);
       setMessages(Array.isArray(messagesRes) ? messagesRes : (messagesRes?.messages || []));
       setStats(statsRes || null);
+      setPrevStats(prevRes || null);
       setUsage(usageRes);
       if (rotateRes) setAutoRotateEnabled(Boolean(rotateRes.enabled));
       setLastSync(new Date());
@@ -130,7 +198,7 @@ export function DashboardPage({ onNavigate, campaigns = [] }) {
     } finally {
       setLoading(false);
     }
-  }, [handleAuthFailure, isAdmin, adminScope]);
+  }, [handleAuthFailure, isAdmin, adminScope, rentang]);
 
   useEffect(() => {
     void loadAll();
@@ -178,32 +246,91 @@ export function DashboardPage({ onNavigate, campaigns = [] }) {
 
   const derived = useMemo(() => {
     const buckets = Array.isArray(stats?.buckets) ? stats.buckets : [];
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
-    const todayBuckets = buckets.filter((b) => Date.parse(b.at) >= startOfToday.getTime());
+    const byStatus = stats?.byStatus || {};
+    const startOfToday = awalHari(Date.now()).getTime();
+    const todayBuckets = buckets.filter((b) => Date.parse(b.at) >= startOfToday);
 
     // Bucket memakai waktu masuk antrean dan status pesan saat ini.
     const sentToday = todayBuckets.reduce((acc, b) => acc + sumStatuses(b, SUCCESS_STATUSES), 0);
     const failedToday = todayBuckets.reduce((acc, b) => acc + sumStatuses(b, FAILURE_STATUSES), 0);
-    const queued = sumStatuses(stats?.byStatus, QUEUED_STATUSES);
-    const closed = sentToday + failedToday;
-    const successRate = closed > 0 ? (sentToday / closed) * 100 : null;
+    const queued = sumStatuses(byStatus, QUEUED_STATUSES);
 
-    const paced = filteredMessages.filter((m) => Number(m.jitterDelayMs) > 0);
-    const avgDelayMs = paced.length
-      ? paced.reduce((sum, m) => sum + Number(m.jitterDelayMs), 0) / paced.length
-      : 0;
+    // Ringkasan periode terpilih.
+    const ok = sumStatuses(byStatus, SUCCESS_STATUSES);
+    const fail = sumStatuses(byStatus, FAILURE_STATUSES);
+    const delivered = (Number(byStatus.delivered) || 0) + (Number(byStatus.read) || 0);
+    const read = Number(byStatus.read) || 0;
+    const prevBy = prevStats?.byStatus || null;
+    const prevOk = prevBy ? sumStatuses(prevBy, SUCCESS_STATUSES) : null;
+    const prevFail = prevBy ? sumStatuses(prevBy, FAILURE_STATUSES) : null;
+    const prevDelivered = prevBy ? (Number(prevBy.delivered) || 0) + (Number(prevBy.read) || 0) : null;
+    const prevRead = prevBy ? Number(prevBy.read) || 0 : null;
 
-    // 12 jam terakhir (jam lokal), termasuk jam tanpa pesan.
-    const hourly = buckets.slice(-12).map((b) => {
+    const periode = {
+      ok,
+      fail,
+      cancelled: Number(byStatus.cancelled) || 0,
+      failRate: persen(fail, ok + fail),
+      deliveredRate: persen(delivered, ok),
+      readRate: persen(read, ok),
+      prev: prevBy
+        ? {
+            ok: prevOk,
+            failRate: persen(prevFail, prevOk + prevFail),
+            deliveredRate: persen(prevDelivered, prevOk),
+            readRate: persen(prevRead, prevOk),
+          }
+        : null,
+    };
+
+    // Per hari lokal: bucket per jam dijumlah ke hari tempat jam itu jatuh.
+    const perHariMap = new Map();
+    for (const b of buckets) {
+      const k = kunciHari(new Date(b.at));
+      const cur = perHariMap.get(k) || { ok: 0, fail: 0 };
+      cur.ok += sumStatuses(b, SUCCESS_STATUSES);
+      cur.fail += sumStatuses(b, FAILURE_STATUSES);
+      perHariMap.set(k, cur);
+    }
+    const daily = [];
+    const tiapLabel = rentang <= 7 ? 1 : rentang <= 14 ? 2 : 5;
+    for (let i = rentang - 1; i >= 0; i -= 1) {
+      const d = awalHari(Date.now() - i * DAY_MS);
+      const k = kunciHari(d);
+      const v = perHariMap.get(k) || { ok: 0, fail: 0 };
+      const idx = rentang - 1 - i;
+      const tanggal = `${d.getDate()} ${BULAN[d.getMonth()]}`;
+      daily.push({
+        key: k,
+        label: i === 0 ? 'Hari ini' : (idx % tiapLabel === (rentang - 1) % tiapLabel ? tanggal : ''),
+        title: d.toLocaleDateString('id-ID', { weekday: 'long', day: 'numeric', month: 'long' }),
+        values: v,
+      });
+    }
+
+    // 24 jam terakhir per jam (jam lokal).
+    const hourly = buckets.slice(-24).map((b, i, arr) => {
       const d = new Date(b.at);
+      const jam = `${String(d.getHours()).padStart(2, '0')}.00`;
       return {
-        label: `${String(d.getHours()).padStart(2, '0')}:00`,
-        sent: sumStatuses(b, SUCCESS_STATUSES),
-        failed: sumStatuses(b, FAILURE_STATUSES),
+        key: b.at,
+        label: i === arr.length - 1 ? 'Kini' : d.getHours() % 3 === 0 ? jam : '',
+        title: `${d.toLocaleDateString('id-ID', { day: 'numeric', month: 'short' })}, ${jam}`,
+        values: { ok: sumStatuses(b, SUCCESS_STATUSES), fail: sumStatuses(b, FAILURE_STATUSES) },
       };
     });
-    const maxHourly = Math.max(1, ...hourly.map((h) => h.sent + h.failed));
+    const sibuk = hourly.reduce((m, h) => (h.values.ok + h.values.fail > (m ? m.values.ok + m.values.fail : 0) ? h : m), null);
+
+    // Rincian status periode.
+    const rincian = [
+      { key: 'read', label: 'Dibaca', value: Number(byStatus.read) || 0, hint: 'Penerima membuka pesan (centang biru)' },
+      { key: 'delivered', label: 'Diterima, belum dibaca', value: Number(byStatus.delivered) || 0, hint: 'Sampai di HP penerima' },
+      { key: 'sent', label: 'Terkirim ke server WhatsApp', value: Number(byStatus.sent) || 0, hint: 'Belum ada konfirmasi sampai' },
+      { key: 'failed', label: 'Gagal', value: Number(byStatus.failed) || 0, color: 'var(--color-chart-fail)' },
+      { key: 'invalid', label: 'Nomor tidak valid / tidak terdaftar', value: (Number(byStatus.invalid_number) || 0) + (Number(byStatus.not_registered) || 0), color: 'var(--color-chart-fail)' },
+      { key: 'queued', label: 'Masih antre', value: sumStatuses(byStatus, QUEUED_STATUSES), color: 'var(--color-ink-faint)' },
+      { key: 'cancelled', label: 'Dibatalkan', value: Number(byStatus.cancelled) || 0, color: 'var(--color-ink-faint)' },
+    ];
 
     const batches = (Array.isArray(stats?.batches) ? stats.batches : []).slice(0, 6).map((b) => ({
       id: b.batchId,
@@ -223,14 +350,24 @@ export function DashboardPage({ onNavigate, campaigns = [] }) {
       sentToday,
       failedToday,
       queued,
-      successRate,
-      avgDelayMs,
+      periode,
+      daily,
       hourly,
-      maxHourly,
+      sibuk,
+      rincian,
       batches,
       recent,
     };
-  }, [stats, filteredMessages, filteredSessions, campaignNameByBatch]);
+  }, [stats, prevStats, rentang, filteredMessages, filteredSessions, campaignNameByBatch]);
+
+  // Broadcast milik dashboard (tabel wa_campaigns) per status.
+  const broadcastStat = useMemo(() => {
+    const hitung = { idle: 0, in_progress: 0, paused: 0, completed: 0, failed: 0 };
+    (campaigns || []).forEach((c) => {
+      if (c?.status in hitung) hitung[c.status] += 1;
+    });
+    return { total: (campaigns || []).length, ...hitung };
+  }, [campaigns]);
 
   // Nilai kuota dari wa-api sudah efektif: bila periode lewat, usedInPeriod = 0
   // dan quotaResetAt = null (periode baru mulai saat pesan berikutnya dikirim).
@@ -243,7 +380,51 @@ export function DashboardPage({ onNavigate, campaigns = [] }) {
     ? usage.remainingInPeriod
     : Math.max(0, quotaLimit - usedInPeriod);
   const quotaPercent = quotaLimit > 0 ? Math.min(100, ((quotaLimit - remainingInPeriod) / quotaLimit) * 100) : 0;
-  const PERIODE_KUOTA = { daily: 'harian', weekly: 'mingguan', monthly: 'bulanan' };
+
+  const gantiRentang = (n) => {
+    setRentang(n);
+    if (typeof window !== 'undefined') localStorage.setItem(STORAGE_RENTANG, String(n));
+  };
+
+  /**
+   * Hal yang perlu ditindak pengguna, urut dari yang paling menghambat kirim.
+   * Kosong = semua normal.
+   */
+  const perhatian = useMemo(() => {
+    const out = [];
+    if (!loading && filteredSessions.length === 0) {
+      out.push({ tone: 'danger', text: 'Belum ada nomor WhatsApp. Hubungkan nomor lewat panel wa-api sebelum mengirim broadcast.' });
+    } else {
+      const putus = filteredSessions.filter((s) => s.status !== 'connected');
+      if (putus.length > 0 && derived.connectedCount === 0) {
+        out.push({ tone: 'danger', text: 'Tidak ada nomor yang terhubung. Broadcast tidak bisa dikirim sampai nomor tersambung lagi.' });
+      } else if (putus.length > 0) {
+        out.push({ tone: 'warn', text: `${putus.length} nomor terputus: ${putus.map((x) => x.name || x.id).slice(0, 3).join(', ')}${putus.length > 3 ? ', …' : ''}. Pesan untuk nomor ini tertahan.` });
+      }
+      const berisiko = filteredSessions.filter((s) => (s.riskScore || 0) >= 60);
+      if (berisiko.length > 0) {
+        out.push({ tone: 'warn', text: `Skor risiko tinggi pada ${berisiko.map((x) => x.name || x.id).join(', ')}. Kurangi volume atau beri jeda lebih panjang.` });
+      }
+    }
+    if (usage && !isUnlimited && quotaLimit > 0) {
+      if (remainingInPeriod <= 0) {
+        out.push({ tone: 'danger', text: 'Kuota pengiriman habis. Pesan baru ditolak sampai periode kuota berikutnya.' });
+      } else if (quotaPercent >= 80) {
+        out.push({ tone: 'warn', text: `Kuota tinggal ${formatNumber(remainingInPeriod)} pesan (${Math.round(100 - quotaPercent)}%).` });
+      }
+    }
+    const tutupHariIni = derived.sentToday + derived.failedToday;
+    if (tutupHariIni >= 10 && derived.failedToday / tutupHariIni > 0.1) {
+      out.push({ tone: 'warn', text: `${fmtPersen(persen(derived.failedToday, tutupHariIni))} pesan hari ini gagal. Periksa nomor tujuan di antrean broadcast.` });
+    }
+    if (broadcastStat.paused > 0) {
+      out.push({ tone: 'info', text: `${broadcastStat.paused} broadcast sedang dijeda.`, aksi: 'broadcast' });
+    }
+    return out;
+  }, [loading, filteredSessions, derived, usage, isUnlimited, quotaLimit, remainingInPeriod, quotaPercent, broadcastStat]);
+
+  const p = derived.periode;
+  const labelRentang = `${rentang} hari terakhir`;
 
   return (
     <div className="space-y-5">
@@ -309,6 +490,22 @@ export function DashboardPage({ onNavigate, campaigns = [] }) {
             </div>
           )}
 
+          <div className="flex items-center p-0.5 bg-surface-alt rounded-lg border border-line" role="group" aria-label="Rentang statistik">
+            {PILIHAN_RENTANG.map((n) => (
+              <button
+                key={n}
+                type="button"
+                onClick={() => gantiRentang(n)}
+                aria-pressed={rentang === n}
+                className={`px-2.5 py-1 rounded-md text-xs font-medium transition-all cursor-pointer ${
+                  rentang === n ? 'bg-surface text-ink font-semibold shadow-xs border border-line/60' : 'text-ink-muted hover:text-ink'
+                }`}
+              >
+                {n} hari
+              </button>
+            ))}
+          </div>
+
           <Button
             onClick={() => loadAll()}
             variant="outline"
@@ -334,127 +531,160 @@ export function DashboardPage({ onNavigate, campaigns = [] }) {
         </div>
       )}
 
-      {/* Metrik ringkas */}
+      {/* Perlu perhatian */}
+      {perhatian.length > 0 && (
+        <section className="bg-surface rounded-lg border border-line p-3.5" aria-label="Perlu perhatian">
+          <h2 className="text-[11px] font-bold text-ink uppercase tracking-wider mb-2">Perlu perhatian</h2>
+          <ul className="space-y-1.5">
+            {perhatian.map((it, i) => (
+              <li
+                key={i}
+                className={`flex items-start gap-2 text-xs rounded-md px-2.5 py-1.5 border ${
+                  it.tone === 'danger'
+                    ? 'bg-clay-wash border-clay-line text-clay-deep'
+                    : it.tone === 'warn'
+                    ? 'bg-honey-wash border-honey-line text-honey-deep'
+                    : 'bg-sea-wash border-sea-line text-sea-deep'
+                }`}
+              >
+                {it.tone === 'info' ? <Info className="w-3.5 h-3.5 shrink-0 mt-px" /> : <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-px" />}
+                <span className="flex-1">{it.text}</span>
+                {it.aksi && (
+                  <button type="button" onClick={() => onNavigate(it.aksi)} className="shrink-0 font-semibold underline-offset-2 hover:underline cursor-pointer">
+                    Buka
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {/* Kondisi sekarang */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="bg-surface  p-3.5 rounded-lg border border-line border-line ">
-          <span className="text-[11px] font-medium text-ink-muted text-ink-muted flex items-center gap-1.5">
-            <Radio className="w-3 h-3" /> Antrean Aktif
+        <div className="bg-surface p-3.5 rounded-lg border border-line">
+          <span className="text-[11px] font-medium text-ink-muted flex items-center gap-1.5">
+            <Send className="w-3 h-3" /> Terkirim hari ini
           </span>
-          <div className="text-xl font-bold text-ink dark:text-white mt-1">
-            {formatNumber(derived.queued)}
-          </div>
+          <div className="text-xl font-bold text-ink mt-1">{formatNumber(derived.sentToday)}</div>
           <div className="text-[10px] text-ink-faint mt-0.5">
-            Menunggu / pacing / sedang dikirim
+            {derived.failedToday > 0 ? `${formatNumber(derived.failedToday)} gagal` : 'Tidak ada yang gagal'}
           </div>
         </div>
 
-        <div className="bg-surface  p-3.5 rounded-lg border border-line border-line ">
-          <span className="text-[11px] font-medium text-ink-muted text-ink-muted flex items-center gap-1.5">
-            <Send className="w-3 h-3" /> Terkirim Hari Ini
+        <div className="bg-surface p-3.5 rounded-lg border border-line">
+          <span className="text-[11px] font-medium text-ink-muted flex items-center gap-1.5">
+            <Radio className="w-3 h-3" /> Antrean aktif
           </span>
-          <div className="text-xl font-bold text-ink dark:text-white mt-1">
-            {formatNumber(derived.sentToday)}
+          <div className="text-xl font-bold text-ink mt-1">{formatNumber(derived.queued)}</div>
+          <div className="text-[10px] text-ink-faint mt-0.5">Menunggu, jeda, atau sedang dikirim</div>
+        </div>
+
+        <div className="bg-surface p-3.5 rounded-lg border border-line">
+          <span className="text-[11px] font-medium text-ink-muted flex items-center gap-1.5">
+            <Megaphone className="w-3 h-3" /> Broadcast
+          </span>
+          <div className="text-xl font-bold text-ink mt-1">
+            {broadcastStat.in_progress}
+            <span className="text-xs font-normal text-ink-faint"> berjalan</span>
           </div>
           <div className="text-[10px] text-ink-faint mt-0.5">
-            {derived.failedToday > 0 ? `${formatNumber(derived.failedToday)} gagal/tidak valid` : 'Tidak ada kegagalan'}
+            {broadcastStat.paused} dijeda · {broadcastStat.idle} draf · {broadcastStat.completed} selesai
           </div>
         </div>
 
-        <div className="bg-surface  p-3.5 rounded-lg border border-line border-line ">
-          <span className="text-[11px] font-medium text-ink-muted text-ink-muted flex items-center gap-1.5">
-            <CircleSlash className="w-3 h-3" /> Tingkat Pengiriman
+        <div className="bg-surface p-3.5 rounded-lg border border-line">
+          <span className="text-[11px] font-medium text-ink-muted flex items-center gap-1.5">
+            <Smartphone className="w-3 h-3" /> Nomor terhubung
           </span>
-          <div className="text-xl font-bold text-brand-deep mt-1">
-            {derived.successRate === null ? '-' : `${derived.successRate.toFixed(1)}%`}
-          </div>
-          <div className="text-[10px] text-ink-faint mt-0.5">
-            Dari {formatNumber(derived.sentToday + derived.failedToday)} pesan selesai hari ini
-          </div>
-        </div>
-
-        <div className="bg-surface  p-3.5 rounded-lg border border-line border-line ">
-          <span className="text-[11px] font-medium text-ink-muted text-ink-muted flex items-center gap-1.5">
-            <Smartphone className="w-3 h-3" /> Sesi WhatsApp Terhubung
-          </span>
-          <div className="text-xl font-bold text-ink dark:text-white mt-1 flex items-center justify-between">
+          <div className="text-xl font-bold text-ink mt-1 flex items-center gap-2">
             <span>
-              {derived.connectedCount}{' '}
-              <span className="text-xs font-normal text-ink-faint">/ {filteredSessions.length} Sesi</span>
+              {derived.connectedCount}
+              <span className="text-xs font-normal text-ink-faint"> / {filteredSessions.length}</span>
             </span>
-            {derived.connectedCount > 0 && <span className="w-2.5 h-2.5 rounded-full bg-brand animate-pulse" />}
+            {derived.connectedCount > 0 && <span className="w-2 h-2 rounded-full bg-leaf" aria-hidden="true" />}
           </div>
-          <div className="text-[10px] text-brand-deep mt-0.5">
-            {autoRotateEnabled ? 'Auto-rotate Aktif' : 'Pilih Nomor Manual'}
-          </div>
+          <div className="text-[10px] text-ink-faint mt-0.5">{autoRotateEnabled ? 'Auto-rotate aktif' : 'Pilih nomor manual'}</div>
         </div>
       </div>
 
-      {/* Kuota & pacing */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-        <div className="bg-surface  p-3.5 rounded-lg border border-line border-line ">
-          <div className="flex items-center justify-between text-[11px] font-medium text-ink-muted text-ink-muted">
-            <span className="flex items-center gap-1.5">
-              <BarChart3 className="w-3 h-3" /> Kuota Pengiriman
-              {usage?.quotaPeriod ? ` ${PERIODE_KUOTA[usage.quotaPeriod] || `(${usage.quotaPeriod})`}` : ''}
-            </span>
-            <span>
-              {!usage
-                ? '-'
-                : isUnlimited
-                ? 'Tanpa batas (admin)'
-                : `${formatNumber(usedInPeriod)} / ${formatNumber(quotaLimit)}`}
-            </span>
+      {/* Kinerja periode */}
+      <section className="bg-surface rounded-lg border border-line p-4 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-1">
+          <div>
+            <h2 className="text-xs font-bold text-ink uppercase tracking-wider">Kinerja pengiriman</h2>
+            <p className="text-[11px] text-ink-muted">
+              {labelRentang}, dibandingkan {rentang} hari sebelumnya. Status pesan dihitung per waktu masuk antrean.
+            </p>
           </div>
-          <Progress value={isUnlimited ? 6 : quotaPercent} className="h-2.5 mt-2" />
-          {usage && !isUnlimited && (
-            <div className="flex items-center justify-between gap-2 text-[10px] text-ink-faint mt-1">
-              <span>Sisa {formatNumber(remainingInPeriod)} pesan</span>
-              <span>
-                {usage.quotaResetAt
-                  ? `Reset ${new Date(usage.quotaResetAt).toLocaleString('id-ID', { day: '2-digit', month: 'long', hour: '2-digit', minute: '2-digit' })}`
-                  : 'Periode baru mulai saat pesan berikutnya'}
-              </span>
-            </div>
-          )}
         </div>
 
-        <div className="bg-surface  p-3.5 rounded-lg border border-line border-line ">
-          <div className="flex items-center justify-between text-[11px] font-medium text-ink-muted text-ink-muted">
-            <span className="flex items-center gap-1.5">
-              <Timer className="w-3 h-3" /> Rata-rata Jeda Anti-Ban (Gaussian Jitter)
-            </span>
-            <span>{(derived.avgDelayMs / 1000).toFixed(1)}s</span>
-          </div>
-          <div className="mt-2 flex items-end gap-1 h-8">
-            {derived.hourly.length === 0 && (
-              <span className="text-[10px] text-ink-faint">Belum ada aktivitas pengiriman tercatat.</span>
-            )}
-            {derived.hourly.map((h) => {
-              const total = h.sent + h.failed;
-              return (
-                <div key={h.label} className="flex-1 flex flex-col items-center gap-1" title={`${h.label}: ${h.sent} terkirim, ${h.failed} gagal`}>
-                  <div className="w-full flex flex-col justify-end" style={{ height: '26px' }}>
-                    <div
-                      className="w-full bg-leaf rounded-t transition-all"
-                      style={{ height: `${Math.max(2, (h.sent / derived.maxHourly) * 26)}px` }}
-                      title={`${h.sent} terkirim`}
-                    />
-                    {h.failed > 0 && (
-                      <div
-                        className="w-full bg-clay transition-all"
-                        style={{ height: `${Math.max(2, (h.failed / derived.maxHourly) * 26)}px` }}
-                        title={`${h.failed} gagal`}
-                      />
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-          <div className="text-[10px] text-ink-faint mt-1">
-            Pesan per jam, 12 jam terakhir (status saat ini)
-          </div>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <KpiTile
+            icon={Send}
+            label="Pesan berhasil"
+            value={formatNumber(p.ok)}
+            delta={p.prev ? deltaPersen(p.ok, p.prev.ok) : null}
+            naikBaik
+            catatan={p.prev ? `${formatNumber(p.prev.ok)} periode lalu` : 'Belum ada pembanding'}
+          />
+          <KpiTile
+            icon={CheckCheck}
+            label="Sampai ke penerima"
+            value={fmtPersen(p.deliveredRate)}
+            delta={p.prev ? selisihPoin(p.deliveredRate, p.prev.deliveredRate) : null}
+            naikBaik
+            catatan="Diterima atau dibaca, dari pesan berhasil"
+          />
+          <KpiTile
+            icon={Eye}
+            label="Dibaca"
+            value={fmtPersen(p.readRate)}
+            delta={p.prev ? selisihPoin(p.readRate, p.prev.readRate) : null}
+            naikBaik
+            catatan="Dari pesan berhasil"
+          />
+          <KpiTile
+            icon={CircleSlash}
+            label="Gagal"
+            value={fmtPersen(p.failRate)}
+            delta={p.prev ? selisihPoin(p.failRate, p.prev.failRate) : null}
+            naikBaik={false}
+            catatan={`${formatNumber(p.fail)} pesan gagal`}
+          />
         </div>
+
+        <div className="min-w-0">
+          <h3 className="text-[11px] font-semibold text-ink mb-1">Pesan per hari</h3>
+          <StackedColumns data={derived.daily} series={SERI_KIRIM} height={170} labelKolom="Tanggal" kosong="Belum ada pesan pada rentang ini." />
+        </div>
+      </section>
+
+      {/* Status pesan + 24 jam terakhir */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+        <section className="bg-surface rounded-lg border border-line p-4 min-w-0">
+          <h2 className="text-xs font-bold text-ink uppercase tracking-wider">Status pesan</h2>
+          <p className="text-[11px] text-ink-muted mb-3">
+            {formatNumber(derived.rincian.reduce((a, r) => a + r.value, 0))} pesan, {labelRentang}
+          </p>
+          <BarList items={derived.rincian} />
+        </section>
+
+        <section className="lg:col-span-2 bg-surface rounded-lg border border-line p-4 min-w-0">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h2 className="text-xs font-bold text-ink uppercase tracking-wider">Aktivitas 24 jam terakhir</h2>
+              <p className="text-[11px] text-ink-muted">
+                {derived.sibuk
+                  ? `Paling sibuk pukul ${derived.sibuk.title.split(', ')[1]} (${formatNumber(derived.sibuk.values.ok + derived.sibuk.values.fail)} pesan).`
+                  : 'Belum ada pesan dalam 24 jam terakhir.'}
+              </p>
+            </div>
+          </div>
+          <div className="mt-2">
+            <StackedColumns data={derived.hourly} series={SERI_KIRIM} height={210} labelKolom="Jam" kosong="Belum ada pesan dalam 24 jam terakhir." />
+          </div>
+        </section>
       </div>
 
       {/* Tabel sesi WhatsApp */}
@@ -609,7 +839,7 @@ export function DashboardPage({ onNavigate, campaigns = [] }) {
                 Batch Broadcast Terbaru
               </h2>
               <p className="text-[11px] text-ink-muted text-ink-muted">
-                Dari statistik wa-api, 7 hari terakhir
+                Dari statistik wa-api, {labelRentang}
               </p>
             </div>
             <Button onClick={() => onNavigate('broadcast')} variant="outline" size="sm" className="text-xs h-7">
@@ -632,8 +862,8 @@ export function DashboardPage({ onNavigate, campaigns = [] }) {
                   <tr>
                     <td colSpan={3} className="py-6 px-4 text-center text-ink-faint text-[11px]">
                       {isAdmin && adminScope === 'me'
-                        ? 'Belum ada broadcast yang dikirim dari akun admin dalam 7 hari terakhir.'
-                        : 'Belum ada broadcast dalam 7 hari terakhir.'}
+                        ? `Belum ada broadcast yang dikirim dari akun admin dalam ${labelRentang}.`
+                        : `Belum ada broadcast dalam ${labelRentang}.`}
                     </td>
                   </tr>
                 )}

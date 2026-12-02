@@ -9,6 +9,31 @@ dicatat di sini karena berdampak langsung ke broadcast yang sedang berjalan.
 
 ---
 
+## [Unreleased] — Multi segmen, pagination broadcast, dashboard bergrafik
+
+Perlu `php artisan migrate` (kolom baru `wa_campaigns.target_groups`).
+
+### Added
+
+- Wizard broadcast: pilih **beberapa segmen** sekaligus (daftar centang + "Pilih
+  semua"), dengan jumlah kontak unik. Disimpan di `targetGroups`; `groupName`
+  berisi label gabungan. "Muat Kontak Segmen" dan Edit ikut membaca semua segmen;
+  broadcast lama (satu segmen) tetap terbaca dari `groupName`.
+- Pagination daftar broadcast (10/20/50 per halaman).
+- Dashboard: panel "Perlu perhatian", pilihan rentang 7/14/30 hari, KPI dengan
+  perbandingan periode sebelumnya (berhasil, sampai, dibaca, gagal), grafik pesan
+  per hari, rincian status, dan aktivitas 24 jam terakhir. Grafik dibuat tanpa
+  pustaka tambahan (`components/charts.jsx`), dengan tooltip dan tampilan tabel.
+  Warna seri biru/merah (`--color-chart-ok/fail`) lolos uji buta warna.
+- Kuota pengiriman pindah dari Overview ke sidebar, di atas info akun
+  (`components/QuotaCard.jsx`, dimuat ulang tiap 60 detik dan saat pindah halaman;
+  saat sidebar diciutkan tampil persentase). Kartu rata-rata jeda dihapus.
+
+### Fixed
+
+- Centang "penerima sudah mengenal" (`optIn`) saat membuat broadcast baru tidak
+  ikut tersimpan karena tidak diteruskan `app.jsx` ke API.
+
 ## [Unreleased] — Penerima dikenal & broadcast bertanda
 
 Butuh wa-api dengan endpoint `POST /sessions/:id/kontak-dikenal` dan setelan
