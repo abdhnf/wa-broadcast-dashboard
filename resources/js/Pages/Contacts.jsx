@@ -24,6 +24,7 @@ import {
   Square,
   MinusSquare,
   SlidersHorizontal,
+  UserCheck,
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { Button } from '../components/ui/Button';
@@ -44,6 +45,8 @@ import {
   updateContact,
   bulkUpdateContacts,
   bulkDeleteContacts,
+  fetchSessions,
+  checkKnownContacts,
 } from '../lib/api';
 import { PHONE_ERROR_MESSAGE, isValidPhone, normalizePhone, toPhoneInput } from '../lib/phone';
 
@@ -54,6 +57,16 @@ export function ContactsPage({ groups = [], onGroupsRefresh, onContactsChange, o
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedGroup, setSelectedGroup] = useState('all');
   const [selectedTagFilter, setSelectedTagFilter] = useState('all');
+  /**
+   * Status "dikenal" kontak bagi satu nomor pengirim (wa-api): pernah chat
+   * (`inbox`) atau punya token kontak tepercaya WhatsApp (`tctoken`). Status ini
+   * milik nomor pengirim, jadi dicek per sesi yang dipilih dan tidak disimpan.
+   */
+  const [sesiList, setSesiList] = useState([]);
+  const [kenalSesi, setKenalSesi] = useState('');
+  const [kenalMap, setKenalMap] = useState(null); // { [phone]: 'inbox' | 'tctoken' | null }
+  const [kenalStatus, setKenalStatus] = useState({ state: 'idle' });
+  const [selectedKenalFilter, setSelectedKenalFilter] = useState('all'); // 'all' | 'dikenal' | 'baru'
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [editingContact, setEditingContact] = useState(null);
@@ -159,7 +172,13 @@ export function ContactsPage({ groups = [], onGroupsRefresh, onContactsChange, o
         ? contactTags.length === 0
         : contactTags.includes(selectedTagFilter));
 
-    return matchesSearch && matchesGroup && matchesTag;
+    const sumberKenal = kenalMap ? kenalMap[c.phone] : undefined;
+    const matchesKenal =
+      !kenalMap ||
+      selectedKenalFilter === 'all' ||
+      (selectedKenalFilter === 'dikenal' ? Boolean(sumberKenal) : !sumberKenal);
+
+    return matchesSearch && matchesGroup && matchesTag && matchesKenal;
   });
 
   // Reset page saat filter/search berubah.
@@ -168,7 +187,42 @@ export function ContactsPage({ groups = [], onGroupsRefresh, onContactsChange, o
   // tanpa kehilangan kontak yang sudah dipilih sebelumnya.
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchQuery, selectedGroup, selectedTagFilter]);
+  }, [searchQuery, selectedGroup, selectedTagFilter, selectedKenalFilter]);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    fetchSessions({ signal: ctrl.signal })
+      .then((list) => setSesiList(Array.isArray(list) ? list : []))
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, []);
+
+  // Cek ulang saat sesi dipilih atau daftar kontak berubah.
+  useEffect(() => {
+    if (!kenalSesi) {
+      setKenalMap(null);
+      setKenalStatus({ state: 'idle' });
+      setSelectedKenalFilter('all');
+      return undefined;
+    }
+    const phones = contacts.map((c) => c.phone).filter(Boolean);
+    if (phones.length === 0) return undefined;
+    const ctrl = new AbortController();
+    setKenalStatus({ state: 'memuat' });
+    checkKnownContacts(kenalSesi, phones, { signal: ctrl.signal })
+      .then((res) => {
+        const peta = {};
+        for (const h of res.hasil) peta[h.nomor] = h.sumber;
+        setKenalMap(peta);
+        setKenalStatus({ state: 'siap', ringkasan: res.ringkasan, tokenDiperiksa: res.tokenDiperiksa });
+      })
+      .catch((err) => {
+        if (ctrl.signal.aborted) return;
+        setKenalMap(null);
+        setKenalStatus({ state: 'gagal', pesan: err?.message || 'Gagal memeriksa kontak' });
+      });
+    return () => ctrl.abort();
+  }, [kenalSesi, contacts]);
 
   const totalFiltered = filteredContacts.length;
   const totalPages = Math.max(1, Math.ceil(totalFiltered / perPage));
@@ -733,8 +787,54 @@ export function ContactsPage({ groups = [], onGroupsRefresh, onContactsChange, o
               ))}
             </select>
           </div>
+
+          {/* Status dikenal bagi satu nomor pengirim */}
+          <div className="flex items-center gap-1.5">
+            <UserCheck className="w-3.5 h-3.5 text-ink-faint shrink-0" />
+            <select
+              value={kenalSesi}
+              onChange={(e) => setKenalSesi(e.target.value)}
+              aria-label="Cek status dikenal untuk nomor pengirim"
+              className="py-1.5 px-2.5 rounded-lg bg-shell bg-surface border border-line text-xs text-ink focus:outline-none focus:border-brand max-w-[14rem]"
+            >
+              <option value="">Status dikenal: pilih nomor pengirim</option>
+              {sesiList.map((ss) => (
+                <option key={ss.id} value={ss.id}>
+                  Dikenal oleh {ss.name || ss.id}{ss.status !== 'connected' ? ' (offline)' : ''}
+                </option>
+              ))}
+            </select>
+            {kenalMap && (
+              <select
+                value={selectedKenalFilter}
+                onChange={(e) => setSelectedKenalFilter(e.target.value)}
+                aria-label="Saring status dikenal"
+                className="py-1.5 px-2.5 rounded-lg bg-shell bg-surface border border-line text-xs text-ink focus:outline-none focus:border-brand"
+              >
+                <option value="all">Semua ({kenalStatus.ringkasan?.total ?? 0})</option>
+                <option value="dikenal">Dikenal ({kenalStatus.ringkasan?.dikenal ?? 0})</option>
+                <option value="baru">Belum dikenal ({kenalStatus.ringkasan?.baru ?? 0})</option>
+              </select>
+            )}
+          </div>
         </div>
       </div>
+
+      {kenalSesi && (
+        <p className="text-[11px] text-ink-muted -mt-1 px-1">
+          {kenalStatus.state === 'memuat' && 'Memeriksa status dikenal…'}
+          {kenalStatus.state === 'gagal' && <span className="text-honey">Tidak bisa memeriksa: {kenalStatus.pesan}</span>}
+          {kenalStatus.state === 'siap' && (
+            <>
+              <strong className="text-ink-soft">{kenalStatus.ringkasan.dikenal}</strong> kontak dikenal nomor ini
+              ({kenalStatus.ringkasan.inbox} pernah chat, {kenalStatus.ringkasan.tctoken} dikenal WhatsApp lewat token),{' '}
+              <strong className="text-ink-soft">{kenalStatus.ringkasan.baru}</strong> belum dikenal. Kontak dikenal tidak memakai
+              kuota penerima baru saat broadcast. Status ini berlaku untuk nomor pengirim yang dipilih saja.
+              {kenalStatus.tokenDiperiksa === false && ' Nomor sedang offline, jadi token belum bisa dicek; kontak dikenal mungkin lebih banyak.'}
+            </>
+          )}
+        </p>
+      )}
 
       {/* Floating / Sticky Bulk Action Bar */}
       {selectedIds.length > 0 && (
@@ -880,6 +980,20 @@ export function ContactsPage({ groups = [], onGroupsRefresh, onContactsChange, o
                         <div className="flex items-center gap-1.5">
                           <Phone className="w-3 h-3 text-ink-faint" />
                           <span>+{c.phone}</span>
+                          {kenalMap && (
+                            kenalMap[c.phone] ? (
+                              <span
+                                className="font-sans text-[9px] font-semibold px-1.5 py-0.5 rounded bg-leaf-wash text-leaf-deep border border-leaf-line"
+                                title={kenalMap[c.phone] === 'inbox' ? 'Pernah mengirim pesan ke nomor pengirim ini' : 'Punya token kontak tepercaya WhatsApp (mis. pernah chat di HP)'}
+                              >
+                                Dikenal{kenalMap[c.phone] === 'tctoken' ? ' · token' : ''}
+                              </span>
+                            ) : (
+                              <span className="font-sans text-[9px] font-medium px-1.5 py-0.5 rounded bg-surface-alt text-ink-muted border border-line" title="Belum dikenal nomor pengirim ini: memakai kuota penerima baru">
+                                Baru
+                              </span>
+                            )
+                          )}
                         </div>
                       </td>
                       {/* Kolom Tag Mandiri */}
