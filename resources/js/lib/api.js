@@ -16,6 +16,18 @@
 
 const STORAGE_USER = 'wa_blast_user';
 const STORAGE_CONFIG = 'wa_blast_config';
+// Token link peluncuran yang dipakai saat login. Dibandingkan dengan ?token=
+// di URL untuk mengenali link milik akun lain, dan dipakai untuk kembali ke
+// form PIN saat sesi berakhir.
+const STORAGE_LAUNCH_TOKEN = 'wa_blast_launch_token';
+
+/** Event window yang dikirim saat API key tidak berlaku lagi; didengar app.jsx. */
+export const AUTH_EXPIRED_EVENT = 'wa-blast:auth-expired';
+
+/** 403 yang berarti akun di-suspend (bukan sekadar akses ke satu sumber daya ditolak). */
+function isSuspendMessage(message) {
+  return /suspend/i.test(String(message || ''));
+}
 
 export class ApiError extends Error {
   constructor(message, status = 0, payload = null) {
@@ -24,8 +36,48 @@ export class ApiError extends Error {
     this.status = status;
     this.payload = payload;
     this.isQuota = status === 429;
-    this.isUnauthorized = status === 401 || status === 403;
+    // 403 biasa ("sesi bukan milik Anda", "butuh role admin") hanya menolak satu
+    // permintaan. Sesi login dianggap berakhir hanya pada 401 (API key tidak
+    // berlaku, mis. dirotasi dari panel) atau 403 karena akun di-suspend.
+    this.isForbidden = status === 403;
+    this.isUnauthorized = status === 401 || (status === 403 && isSuspendMessage(message));
   }
+}
+
+/**
+ * Beri tahu app bahwa sesi berakhir. Dipanggil dari satu tempat (pembuat
+ * error di bawah) supaya halaman mana pun yang menerima 401 mengembalikan
+ * pengguna ke form PIN, bukan hanya halaman Dashboard.
+ */
+function notifyAuthExpired(err) {
+  if (typeof window === 'undefined' || !err?.isUnauthorized) return;
+  window.dispatchEvent(new CustomEvent(AUTH_EXPIRED_EVENT, { detail: { message: err.message, status: err.status } }));
+}
+
+/** ApiError dari respons gagal; memicu logout bila sesi berakhir. */
+function responseError(payload, status) {
+  const err = new ApiError(extractErrorMessage(payload, status), status, payload);
+  notifyAuthExpired(err);
+  return err;
+}
+
+/** ApiError saat API key belum ada di browser (storage dihapus/rusak). */
+function missingKeyError() {
+  const err = new ApiError('API key belum tersinkron. Silakan masuk ulang melalui link peluncuran.', 401);
+  notifyAuthExpired(err);
+  return err;
+}
+
+/** Token link peluncuran yang terakhir dipakai login (atau null). */
+export function getLaunchToken() {
+  if (typeof window === 'undefined') return null;
+  return window.localStorage.getItem(STORAGE_LAUNCH_TOKEN) || null;
+}
+
+export function saveLaunchToken(token) {
+  if (typeof window === 'undefined') return;
+  if (token) window.localStorage.setItem(STORAGE_LAUNCH_TOKEN, token);
+  else window.localStorage.removeItem(STORAGE_LAUNCH_TOKEN);
 }
 
 function readJson(storageKey) {
@@ -111,7 +163,7 @@ function extractErrorMessage(payload, status) {
     if (typeof payload.message === 'string' && payload.message) return payload.message;
   }
   if (status === 429) return 'Kuota pengiriman periode ini sudah tercapai.';
-  if (status === 401) return 'API key tidak valid. Silakan masuk ulang dari panel wa-api.';
+  if (status === 401) return 'Sesi berakhir. Masukkan PIN lagi.';
   if (status === 403) return 'Akun Anda tidak punya akses ke sumber daya ini.';
   return `Permintaan gagal (HTTP ${status || 'tanpa respons'}).`;
 }
@@ -126,7 +178,7 @@ export async function apiFetch(path, { method = 'GET', body, signal, raw = false
     throw new ApiError('Alamat backend wa-api belum dikonfigurasi. Masuk ulang melalui link dari panel wa-api.', 0);
   }
   if (!apiKey) {
-    throw new ApiError('API key belum tersinkron. Silakan masuk ulang melalui link peluncuran.', 401);
+    throw missingKeyError();
   }
 
   const url = `${base}${path.startsWith('/') ? path : `/${path}`}`;
@@ -159,7 +211,7 @@ export async function apiFetch(path, { method = 'GET', body, signal, raw = false
   }
 
   if (!response.ok) {
-    throw new ApiError(extractErrorMessage(payload, response.status), response.status, payload);
+    throw responseError(payload, response.status);
   }
   return payload;
 }
@@ -180,7 +232,7 @@ export function fetchSessions({ signal } = {}) {
 export async function crmFetch(path, { method = 'GET', body, signal } = {}) {
   const { apiKey } = getApiConfig();
   if (!apiKey) {
-    throw new ApiError('API key belum tersinkron. Silakan masuk ulang melalui link peluncuran.', 401);
+    throw missingKeyError();
   }
 
   const url = `/api/crm${path.startsWith('/') ? path : `/${path}`}`;
@@ -208,7 +260,7 @@ export async function crmFetch(path, { method = 'GET', body, signal } = {}) {
   }
 
   if (!response.ok) {
-    throw new ApiError(extractErrorMessage(payload, response.status), response.status, payload);
+    throw responseError(payload, response.status);
   }
   return payload;
 }
@@ -560,7 +612,7 @@ export function clearQueue(sessionId, reason, batchId) {
 export async function uploadTemplateMedia(file) {
   const { apiKey } = getApiConfig();
   if (!apiKey) {
-    throw new ApiError('API key belum tersinkron. Silakan masuk ulang dari panel wa-api.', 401);
+    throw missingKeyError();
   }
 
   const form = new FormData();
@@ -588,7 +640,7 @@ export async function uploadTemplateMedia(file) {
     throw new ApiError('Berkas terlalu besar untuk diterima server dashboard.', 413, payload);
   }
   if (!response.ok || !payload?.url) {
-    throw new ApiError(extractErrorMessage(payload, response.status), response.status, payload);
+    throw responseError(payload, response.status);
   }
   return payload;
 }
@@ -600,7 +652,7 @@ export async function uploadTemplateMedia(file) {
 export async function uploadMediaFile(file) {
   const { base, apiKey } = getApiConfig();
   if (!apiKey) {
-    throw new ApiError('API key belum tersinkron. Silakan masuk ulang dari panel wa-api.', 401);
+    throw missingKeyError();
   }
 
   // Backend wa-api punya dua jalur unggah:
@@ -645,7 +697,7 @@ export async function uploadMediaFile(file) {
     payload = null;
   }
   if (!response.ok || !payload?.url) {
-    throw new ApiError(extractErrorMessage(payload, response.status), response.status, payload);
+    throw responseError(payload, response.status);
   }
   return payload;
 }
@@ -657,7 +709,7 @@ export function formatNumber(value) {
   return n.toLocaleString('id-ID');
 }
 
-export { STORAGE_USER, STORAGE_CONFIG };
+export { STORAGE_USER, STORAGE_CONFIG, STORAGE_LAUNCH_TOKEN };
 
 // ---------- Inbox (riwayat dua arah: masuk dari arsip /inbound, keluar dari /messages wa-api) ----------
 
