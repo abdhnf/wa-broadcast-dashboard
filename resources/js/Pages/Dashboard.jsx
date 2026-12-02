@@ -28,7 +28,6 @@ import {
   fetchUsage,
   formatNumber,
   updateAutoRotateSettings,
-  clearApiConfig,
   STORAGE_USER
 } from '../lib/api';
 import {
@@ -94,15 +93,10 @@ export function DashboardPage({ onNavigate, campaigns = [] }) {
     }
   };
 
-  const handleAuthFailure = useCallback((err) => {
-    if (err instanceof ApiError && err.isUnauthorized) {
-      clearApiConfig();
-      if (typeof window !== 'undefined') window.localStorage.removeItem(STORAGE_USER);
-      setError('Sesi login tidak valid lagi. Silakan muat ulang halaman dan masuk kembali lewat link dari panel wa-api.');
-      return true;
-    }
-    return false;
-  }, []);
+  // Sesi berakhir (401 / akun di-suspend) ditangani app.jsx lewat event dari
+  // lib/api.js: pengguna langsung dibawa ke form PIN. Di sini cukup jangan
+  // menampilkan error yang sama di kartu halaman.
+  const handleAuthFailure = useCallback((err) => Boolean(err instanceof ApiError && err.isUnauthorized), []);
 
   const loadAll = useCallback(async ({ silent = false } = {}) => {
     if (!silent) setLoading(true);
@@ -238,10 +232,18 @@ export function DashboardPage({ onNavigate, campaigns = [] }) {
     };
   }, [stats, filteredMessages, filteredSessions, campaignNameByBatch]);
 
+  // Nilai kuota dari wa-api sudah efektif: bila periode lewat, usedInPeriod = 0
+  // dan quotaResetAt = null (periode baru mulai saat pesan berikutnya dikirim).
   const quotaLimit = usage?.quotaLimit ?? 0;
   const usedInPeriod = usage?.usedInPeriod ?? 0;
-  const quotaPercent = quotaLimit > 0 ? Math.min(100, (usedInPeriod / quotaLimit) * 100) : 0;
-  const isUnlimited = usage?.remainingInPeriod === null || usage?.remainingInPeriod === undefined;
+  // remainingInPeriod null = tanpa batas (admin). Field yang tidak ada (wa-api
+  // lama) tidak dianggap tanpa batas: sisa dihitung dari limit - pemakaian.
+  const isUnlimited = usage ? usage.remainingInPeriod === null : false;
+  const remainingInPeriod = typeof usage?.remainingInPeriod === 'number'
+    ? usage.remainingInPeriod
+    : Math.max(0, quotaLimit - usedInPeriod);
+  const quotaPercent = quotaLimit > 0 ? Math.min(100, ((quotaLimit - remainingInPeriod) / quotaLimit) * 100) : 0;
+  const PERIODE_KUOTA = { daily: 'harian', weekly: 'mingguan', monthly: 'bulanan' };
 
   return (
     <div className="space-y-5">
@@ -392,18 +394,28 @@ export function DashboardPage({ onNavigate, campaigns = [] }) {
         <div className="bg-surface  p-3.5 rounded-lg border border-line border-line ">
           <div className="flex items-center justify-between text-[11px] font-medium text-ink-muted text-ink-muted">
             <span className="flex items-center gap-1.5">
-              <BarChart3 className="w-3 h-3" /> Kuota Pengiriman {usage?.quotaPeriod ? `(${usage.quotaPeriod})` : ''}
+              <BarChart3 className="w-3 h-3" /> Kuota Pengiriman
+              {usage?.quotaPeriod ? ` ${PERIODE_KUOTA[usage.quotaPeriod] || `(${usage.quotaPeriod})`}` : ''}
             </span>
             <span>
-              {isUnlimited ? 'Tanpa batas (admin)' : `${formatNumber(usedInPeriod)} / ${formatNumber(quotaLimit)}`}
+              {!usage
+                ? '-'
+                : isUnlimited
+                ? 'Tanpa batas (admin)'
+                : `${formatNumber(usedInPeriod)} / ${formatNumber(quotaLimit)}`}
             </span>
           </div>
           <Progress value={isUnlimited ? 6 : quotaPercent} className="h-2.5 mt-2" />
-          <div className="text-[10px] text-ink-faint mt-1">
-            {usage?.quotaResetAt
-              ? `Reset ${new Date(usage.quotaResetAt).toLocaleDateString('id-ID', { day: '2-digit', month: 'long' })}`
-              : 'Jadwal reset belum tercatat'}
-          </div>
+          {usage && !isUnlimited && (
+            <div className="flex items-center justify-between gap-2 text-[10px] text-ink-faint mt-1">
+              <span>Sisa {formatNumber(remainingInPeriod)} pesan</span>
+              <span>
+                {usage.quotaResetAt
+                  ? `Reset ${new Date(usage.quotaResetAt).toLocaleString('id-ID', { day: '2-digit', month: 'long', hour: '2-digit', minute: '2-digit' })}`
+                  : 'Periode baru mulai saat pesan berikutnya'}
+              </span>
+            </div>
+          )}
         </div>
 
         <div className="bg-surface  p-3.5 rounded-lg border border-line border-line ">

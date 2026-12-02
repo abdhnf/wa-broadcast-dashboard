@@ -9,6 +9,41 @@ dicatat di sini karena berdampak langsung ke broadcast yang sedang berjalan.
 
 ---
 
+## [Unreleased] — Alur masuk & sesi login
+
+Hasil audit dari sesi wa-api. Butuh wa-api dengan PIN brute-force guard dan kuota
+efektif (perubahan wa-api di working tree setelah 566e1ad).
+
+### Fixed
+
+- **Link milik akun lain diabaikan.** Token link peluncuran disimpan saat login
+  (`wa_blast_launch_token`). Dashboard yang dibuka dengan `?token=` berbeda keluar
+  dan menampilkan form PIN untuk link itu; token sama tetap masuk tanpa PIN.
+- **401 tidak membawa ke form PIN.** `lib/api.js` mengirim event `wa-blast:auth-expired`
+  dari semua jalur (wa-api, CRM, unggah); `app.jsx` mengosongkan state, kembali ke
+  `/auth/launch?token=<token tersimpan>`, dan menampilkan "Sesi berakhir, masukkan PIN
+  lagi". Berlaku juga saat API key dirotasi dari panel (teruji: ±15 detik).
+- **403 biasa tidak lagi me-logout.** `ApiError.isUnauthorized` hanya untuk 401 atau
+  403 yang menyebut akun di-suspend; ada `isForbidden` untuk 403 lain.
+- API CRM Laravel membalas **503** (bukan 401) saat wa-api tidak terjangkau/5xx/alamat
+  kosong, dan **403** dengan pesan wa-api saat akun di-suspend. Sebelumnya gangguan
+  wa-api akan mengeluarkan semua pengguna.
+- Mode dev: modul entry dimuat dua kali oleh HMR Vite (self-import `app.jsx?t=`),
+  `createRoot` terpanggil dua kali. Root dipakai ulang dan pembacaan sesi awal disimpan
+  sekali per muat halaman.
+
+### Changed
+
+- Form PIN menampilkan pesan server apa adanya ("Sisa N percobaan", "dikunci 15
+  menit", akun di-suspend). Saat 429 tombol dinonaktifkan dengan hitung mundur.
+  Pesan fallback tidak lagi menyebut port.
+- Kartu kuota Dashboard: "Periode baru mulai saat pesan berikutnya" bila
+  `quotaResetAt` null, sisa kuota dari `remainingInPeriod`, nama periode dalam
+  bahasa Indonesia. Field `remainingInPeriod` yang tidak ada tidak lagi dianggap
+  "tanpa batas".
+
+---
+
 ## [Unreleased] — Jam kirim & aturan anti-ban dari wa-api 566e1ad, tabel antrean dirapikan
 
 ### Added

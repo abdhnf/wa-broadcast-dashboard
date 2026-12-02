@@ -48,8 +48,20 @@ class CrmController extends Controller
     private bool $dibatasiGateway = false;
 
     /**
+     * Penyebab verifikasi gagal selain kunci salah: `tidak_terjangkau` (wa-api
+     * mati, timeout, 5xx, alamat kosong) atau `ditangguhkan` (akun di-suspend).
+     * Dibedakan dari 401 karena dashboard me-logout pengguna pada 401; gangguan
+     * gateway tidak boleh mengeluarkan semua orang.
+     */
+    private ?string $penyebabGagal = null;
+
+    /** Pesan wa-api untuk akun yang di-suspend (403), diteruskan apa adanya. */
+    private ?string $pesanDitangguhkan = null;
+
+    /**
      * Verifikasi API key ke wa-api dan kembalikan identitas pemiliknya.
-     * Balasan null berarti key tidak sah atau wa-api tidak terjangkau.
+     * Balasan null berarti key tidak sah, akun di-suspend, atau wa-api tidak
+     * terjangkau; penyebabnya dicatat di `$penyebabGagal` untuk unauthorized().
      *
      * `protected`, bukan `private`, supaya tes bisa menggantinya tanpa
      * menghubungi wa-api sungguhan — pola yang sama dipakai OtpController.
@@ -63,6 +75,8 @@ class CrmController extends Controller
 
         $base = rtrim((string) (config('services.wa_api.base') ?: ''), '/');
         if ($base === '') {
+            $this->penyebabGagal = 'tidak_terjangkau';
+
             return null;
         }
 
@@ -89,6 +103,23 @@ class CrmController extends Controller
             // Bukan kunci yang salah: gateway sedang membatasi. Dibedakan supaya
             // pesan ke pengguna tidak menyesatkan ("kunci tidak valid").
             $this->dibatasiGateway = true;
+
+            return null;
+        }
+
+        if ($status === 0 || $status >= 500) {
+            $this->penyebabGagal = 'tidak_terjangkau';
+
+            return null;
+        }
+
+        if ($status === 403) {
+            // wa-api memakai 403 di /auth/me hanya untuk akun yang di-suspend.
+            $this->penyebabGagal = 'ditangguhkan';
+            $data = is_string($body) ? json_decode($body, true) : null;
+            $this->pesanDitangguhkan = is_array($data) && is_string($data['error'] ?? null)
+                ? $data['error']
+                : 'Akun Anda sedang di-suspend.';
 
             return null;
         }
@@ -122,8 +153,18 @@ class CrmController extends Controller
             ], 429);
         }
 
+        if ($this->penyebabGagal === 'tidak_terjangkau') {
+            return response()->json([
+                'error' => 'wa-api tidak dapat dihubungi untuk memeriksa API key. Coba lagi sebentar.',
+            ], 503);
+        }
+
+        if ($this->penyebabGagal === 'ditangguhkan') {
+            return response()->json(['error' => $this->pesanDitangguhkan], 403);
+        }
+
         return response()->json([
-            'error' => 'API key tidak valid atau wa-api tidak dapat dihubungi.',
+            'error' => 'API key tidak valid. Masuk ulang lewat link dari panel wa-api.',
         ], 401);
     }
 

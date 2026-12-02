@@ -12,7 +12,10 @@ import { PlaygroundPage } from './Pages/Playground';
 import { SettingsPage } from './Pages/Settings';
 import { LoginPage } from './Pages/Auth/Login';
 import {
+  AUTH_EXPIRED_EVENT,
   clearApiConfig,
+  getLaunchToken,
+  saveLaunchToken,
   createCampaign,
   crmFetch,
   deleteCampaign,
@@ -25,6 +28,47 @@ import {
 } from './lib/api';
 
 /**
+ * Baca sesi login tersimpan saat app dimuat.
+ *
+ * Link milik akun lain: dashboard yang sudah login sebagai A lalu dibuka lewat
+ * link B tidak boleh tetap sebagai A. Token `?token=` yang berbeda dari token
+ * login tersimpan (atau login lama yang tokennya belum tercatat) = keluar dan
+ * minta PIN untuk token baru. Token sama = tetap masuk tanpa PIN.
+ */
+function bacaSesiAwal() {
+  if (typeof window === 'undefined') return { user: null, notice: null };
+  // Hasilnya disimpan sekali per muat halaman. Fungsi ini menghapus storage
+  // saat link milik akun lain; bila dipanggil lagi (modul entry dieksekusi dua
+  // kali oleh HMR Vite di mode dev), panggilan kedua tidak boleh kehilangan
+  // pesan "link berbeda" karena storage-nya sudah kosong.
+  if (!window.__waBlastSesiAwal) window.__waBlastSesiAwal = hitungSesiAwal();
+  return window.__waBlastSesiAwal;
+}
+
+function hitungSesiAwal() {
+  const saved = localStorage.getItem(STORAGE_USER);
+  let user = null;
+  try {
+    user = saved ? JSON.parse(saved) : null;
+  } catch {
+    /* abaikan data rusak */
+  }
+  if (!user) return { user: null, notice: null };
+
+  const urlToken = new URLSearchParams(window.location.search).get('token');
+  if (urlToken && urlToken !== getLaunchToken()) {
+    localStorage.removeItem(STORAGE_USER);
+    clearApiConfig();
+    saveLaunchToken(null);
+    return {
+      user: null,
+      notice: `Link ini berbeda dengan link yang dipakai masuk${user.name ? ` sebagai ${user.name}` : ''}. Masukkan PIN untuk link ini.`,
+    };
+  }
+  return { user, notice: null };
+}
+
+/**
  * Akar aplikasi dashboard.
  *
  * Data CRM (grup, kontak, template, broadcast) dimuat sekali di sini lalu
@@ -34,19 +78,10 @@ import {
 export function StandaloneApp() {
   const [currentTab, setCurrentTab] = useState('dashboard');
   const [blastLaunchGroup, setBlastLaunchGroup] = useState('');
-  const [user, setUser] = useState(() => {
-    if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem(STORAGE_USER);
-      if (saved) {
-        try {
-          return JSON.parse(saved);
-        } catch (e) {
-          /* abaikan data rusak */
-        }
-      }
-    }
-    return null;
-  });
+  const [sesiAwal] = useState(bacaSesiAwal);
+  const [user, setUser] = useState(sesiAwal.user);
+  // Pesan di form PIN setelah keluar paksa (sesi berakhir / ganti akun).
+  const [loginNotice, setLoginNotice] = useState(sesiAwal.notice);
   const [sessions, setSessions] = useState([]);
   const [groups, setGroups] = useState([]);
   const [templates, setTemplates] = useState([]);
@@ -54,28 +89,57 @@ export function StandaloneApp() {
   const [contacts, setContacts] = useState([]);
   const [contactCount, setContactCount] = useState(0);
 
-  const handleLogin = (userData) => {
+  const handleLogin = (userData, launchToken) => {
     setUser(userData);
+    setLoginNotice(null);
     if (typeof window !== 'undefined') {
       localStorage.setItem(STORAGE_USER, JSON.stringify(userData));
+      saveLaunchToken(launchToken || null);
     }
   };
 
-  const handleLogout = () => {
+  /**
+   * Keluar dan kembali ke form PIN.
+   *
+   * `expired`: keluar paksa karena API key tidak berlaku (401, mis. dirotasi
+   * dari panel) atau akun di-suspend. Token link disimpan supaya form PIN
+   * langsung siap untuk link yang sama. Keluar manual menghapus token juga,
+   * sehingga masuk lagi butuh link dari panel.
+   */
+  const handleLogout = useCallback(({ expired = false, message = null } = {}) => {
     setUser(null);
     setSessions([]);
     setGroups([]);
     setTemplates([]);
     setCampaigns([]);
+    setContacts([]);
+    setContactCount(0);
     clearApiConfig();
+    setLoginNotice(expired ? (message || 'Sesi berakhir, masukkan PIN lagi.') : null);
     if (typeof window !== 'undefined') {
       localStorage.removeItem(STORAGE_USER);
-      // Jika saat ini di root '/', arahkan ke /auth/launch agar form input token/PIN tampil
-      if (window.location.pathname === '/') {
-        window.history.replaceState({}, '', '/auth/launch');
-      }
+      const token = expired ? getLaunchToken() : null;
+      if (!expired) saveLaunchToken(null);
+      const tujuan = token ? `/auth/launch?token=${encodeURIComponent(token)}` : '/auth/launch';
+      window.history.replaceState({}, '', tujuan);
     }
-  };
+  }, []);
+
+  // 401 dari halaman mana pun (lib/api.js mengirim event ini) = sesi berakhir.
+  useEffect(() => {
+    const onExpired = (e) => {
+      const st = e?.detail?.status;
+      const msg = e?.detail?.message || '';
+      handleLogout({
+        expired: true,
+        message: st === 403 && /suspend/i.test(msg)
+          ? `${msg} Masuk lagi setelah akun diaktifkan.`
+          : 'Sesi berakhir, masukkan PIN lagi.',
+      });
+    };
+    window.addEventListener(AUTH_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(AUTH_EXPIRED_EVENT, onExpired);
+  }, [handleLogout]);
 
   // Daftar sesi WhatsApp milik user (dipakai pemilih nomor di Playground & Blast Engine).
   const refreshSessions = useCallback(async () => {
@@ -190,7 +254,7 @@ export function StandaloneApp() {
   if (!user) {
     return (
       <ThemeProvider>
-        <LoginPage onLogin={handleLogin} />
+        <LoginPage onLogin={handleLogin} notice={loginNotice} />
       </ThemeProvider>
     );
   }
@@ -270,5 +334,9 @@ export function StandaloneApp() {
 // Support both standard Inertia page rendering and Direct mount fallback
 const el = document.getElementById('app');
 if (el) {
-  createRoot(el).render(<StandaloneApp />);
+  // Root dipakai ulang bila modul ini dieksekusi lagi (HMR Vite di mode dev
+  // bisa memuat entry dua kali); createRoot kedua pada container yang sama
+  // membuat dua pohon React berebut satu elemen.
+  if (!el.__waBlastRoot) el.__waBlastRoot = createRoot(el);
+  el.__waBlastRoot.render(<StandaloneApp />);
 }

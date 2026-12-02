@@ -4,7 +4,19 @@ import { Button } from '../../components/ui/Button';
 import { saveApiConfig } from '../../lib/api';
 import { resolveWaApiBase, resolveWaPanelUrl } from '../../lib/endpoints';
 
-export function LoginPage({ onLogin }) {
+/** Ambil lama kunci dari pesan 429 wa-api ("... 15 menit"); bawaan 15 menit. */
+function menitKunci(pesan) {
+  const m = /(\d+)\s*menit/i.exec(String(pesan || ''));
+  return m ? Math.max(1, Number(m[1])) : 15;
+}
+
+/** 125 -> "2:05" */
+function formatSisa(detik) {
+  const d = Math.max(0, Math.ceil(detik));
+  return `${Math.floor(d / 60)}:${String(d % 60).padStart(2, '0')}`;
+}
+
+export function LoginPage({ onLogin, notice = null }) {
   const apiUrl = React.useMemo(() => resolveWaApiBase(), []);
   const panelUrl = React.useMemo(() => resolveWaPanelUrl(), []);
   const [token, setToken] = useState('');
@@ -12,6 +24,23 @@ export function LoginPage({ onLogin }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [tokenDetected, setTokenDetected] = useState(false);
+  // Kunci sementara setelah 429 (terlalu banyak PIN salah): epoch ms.
+  const [lockedUntil, setLockedUntil] = useState(0);
+  const [now, setNow] = useState(() => Date.now());
+  const sisaKunciDetik = lockedUntil > now ? (lockedUntil - now) / 1000 : 0;
+
+  useEffect(() => {
+    if (!lockedUntil) return undefined;
+    const t = setInterval(() => {
+      const n = Date.now();
+      setNow(n);
+      if (n >= lockedUntil) {
+        setLockedUntil(0);
+        setError(null);
+      }
+    }, 1000);
+    return () => clearInterval(t);
+  }, [lockedUntil]);
 
   // Baca token dari URL query string ?token=...
   useEffect(() => {
@@ -53,10 +82,25 @@ export function LoginPage({ onLogin }) {
         }),
       });
 
-      const data = await response.json();
+      let data = null;
+      try {
+        data = await response.json();
+      } catch {
+        data = null;
+      }
 
-      if (!response.ok || !data.success) {
-        setError(data.error || 'Autentikasi gagal. Pastikan token belum kedaluwarsa dan PIN sesuai.');
+      if (!response.ok || !data?.success) {
+        // Pesan wa-api ditampilkan apa adanya: sudah memuat "Sisa N percobaan",
+        // "dikunci 15 menit", atau "akun di-suspend".
+        const pesan = data?.error || (response.status >= 500
+          ? 'Server WhatsApp API sedang bermasalah. Coba lagi sebentar.'
+          : 'Autentikasi gagal. Pastikan link masih berlaku dan PIN sesuai.');
+        setError(pesan);
+        setPin('');
+        if (response.status === 429) {
+          setNow(Date.now());
+          setLockedUntil(Date.now() + menitKunci(pesan) * 60_000);
+        }
         return;
       }
 
@@ -74,11 +118,14 @@ export function LoginPage({ onLogin }) {
         quotaPerWeek: data.user.quotaPerWeek,
         quotaLimit: data.user.quotaLimit,
         usedInPeriod: data.user.usedInPeriod,
+        quotaPeriod: data.user.quotaPeriod,
+        quotaResetAt: data.user.quotaResetAt ?? null,
+        remainingInPeriod: data.user.remainingInPeriod,
         avatarUrl: `https://ui-avatars.com/api/?name=${encodeURIComponent(data.user.name)}&background=059669&color=fff`,
-      });
+      }, token.trim());
 
     } catch {
-      setError('Gagal menghubungi server WA API gateway. Pastikan backend di port 3100 aktif.');
+      setError('Server WhatsApp API tidak dapat dihubungi. Periksa koneksi jaringan lalu coba lagi.');
     } finally {
       setLoading(false);
     }
@@ -98,7 +145,14 @@ export function LoginPage({ onLogin }) {
 
         <div className="border border-line border-line rounded-lg p-6 bg-surface bg-surface  space-y-4">
           
-          {tokenDetected ? (
+          {notice && (
+            <div role="status" className="p-3 rounded-lg bg-honey-wash border border-honey-line flex items-start gap-2 text-xs text-honey">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{notice}</span>
+            </div>
+          )}
+
+          {notice ? null : tokenDetected ? (
             <div className="p-3 rounded-lg bg-brand-wash  border border-brand-line flex items-center gap-2 text-xs text-brand-deep">
               <ShieldCheck className="w-4 h-4 shrink-0 text-brand-deep" />
               <span>Token peluncuran terdeteksi. Silakan masukkan PIN 6-digit Anda.</span>
@@ -153,15 +207,23 @@ export function LoginPage({ onLogin }) {
             </div>
 
             {error && (
-              <div className="p-2.5 rounded-lg bg-clay-wash dark:bg-rose-950/50 border border-clay-line text-xs text-clay text-clay flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0" />
-                <span>{error}</span>
+              <div role="alert" className="p-2.5 rounded-lg bg-clay-wash dark:bg-rose-950/50 border border-clay-line text-xs text-clay flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-px" />
+                <span>
+                  {error}
+                  {sisaKunciDetik > 0 && (
+                    <span className="block mt-1 text-[11px]">
+                      Tunggu {formatSisa(sisaKunciDetik)} sebelum mencoba lagi. Pastikan PIN yang dipakai adalah PIN
+                      akses Blast dari panel wa-api.
+                    </span>
+                  )}
+                </span>
               </div>
             )}
 
             <Button
               type="submit"
-              disabled={loading || pin.length !== 6 || !token}
+              disabled={loading || pin.length !== 6 || !token || sisaKunciDetik > 0}
               className="w-full h-10 bg-brand hover:bg-brand-strong text-white font-semibold text-xs rounded-lg transition disabled:opacity-50 cursor-pointer "
             >
               {loading ? (
@@ -169,6 +231,8 @@ export function LoginPage({ onLogin }) {
                   <RefreshCw className="w-4 h-4 animate-spin" />
                   <span>Memverifikasi PIN...</span>
                 </div>
+              ) : sisaKunciDetik > 0 ? (
+                <span>Dikunci sementara ({formatSisa(sisaKunciDetik)})</span>
               ) : (
                 <span>Buka Blast Dashboard</span>
               )}
