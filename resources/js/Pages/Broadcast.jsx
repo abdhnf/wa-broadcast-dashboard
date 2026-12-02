@@ -481,6 +481,18 @@ function getCampaignStats(camp) {
   };
 }
 
+/** Batas kolom `group_name` (150) untuk label segmen gabungan. */
+function labelSegmen(names) {
+  const teks = (names || []).join(', ');
+  return teks.length > 150 ? `${teks.slice(0, 147)}...` : teks;
+}
+
+/** Daftar segmen target broadcast; broadcast lama hanya punya `groupName`. */
+function segmenBroadcast(camp) {
+  if (Array.isArray(camp?.targetGroups) && camp.targetGroups.length > 0) return camp.targetGroups;
+  return camp?.groupName && !camp.groupName.startsWith('Tag: ') ? [camp.groupName] : [];
+}
+
 export function BroadcastPage({ groups, templates, sessions, contacts = [], launchGroup, onLaunchConsumed, onSessionsRefresh, campaigns: initialCampaigns, onCampaignCreate, onCampaignUpdate, onCampaignDelete }) {
   // Daftar broadcast berasal dari tabel `wa_campaigns` (MySQL, lewat app.jsx),
   // bukan lagi array di dalam memori komponen. Jadi broadcast yang dibuat di sini
@@ -495,6 +507,9 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
   const [queueStatusFilter, setQueueStatusFilter] = useState('all');
   const [queueSearch, setQueueSearch] = useState('');
   const [queuePage, setQueuePage] = useState(1);
+  // Pagination daftar broadcast (tampilan 'campaigns').
+  const [campaignPage, setCampaignPage] = useState(1);
+  const [campaignPerPage, setCampaignPerPage] = useState(10);
 
   const [queueMessages, setQueueMessages] = useState([]);
   /**
@@ -527,7 +542,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
   const [editingCampaign, setEditingCampaign] = useState(null); // Broadcast yang sedang diedit
   const [campaignName, setCampaignName] = useState('');
   const [targetType, setTargetType] = useState('group'); // 'group' | 'tag'
-  const [selectedGroup, setSelectedGroup] = useState('');
+  const [selectedGroups, setSelectedGroups] = useState([]); // nama segmen terpilih (bisa lebih dari satu)
   const [tagSelectionType, setTagSelectionType] = useState('single'); // 'single' | 'multiple'
   const [selectedTags, setSelectedTags] = useState([]); // array tag terpilih
   const [tagMatchMode, setTagMatchMode] = useState('or'); // 'or' | 'and'
@@ -791,8 +806,20 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     [sessions],
   );
 
-  const groupMembers = useCallback(
-    (groupName) => (contacts || []).filter((c) => c.group === groupName || c.group_name === groupName),
+  /** Kontak anggota satu atau beberapa segmen; nomor yang sama hanya dihitung sekali. */
+  const segmentMembers = useCallback(
+    (names) => {
+      const pilih = new Set((names || []).filter(Boolean));
+      if (pilih.size === 0) return [];
+      const seen = new Set();
+      return (contacts || []).filter((c) => {
+        if (!pilih.has(c.group) && !pilih.has(c.group_name)) return false;
+        const key = normalizePhone(c.phone) || c.id;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    },
     [contacts],
   );
 
@@ -858,8 +885,8 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
   // Anggota target dinamis: berdasarkan group atau tag (or / and)
   const resolvedTargetMembers = useMemo(() => {
     if (targetType === 'group') {
-      if (!selectedGroup) return [];
-      return groupMembers(selectedGroup);
+      if (selectedGroups.length === 0) return [];
+      return segmentMembers(selectedGroups);
     }
 
     if (selectedTags.length === 0) return [];
@@ -875,7 +902,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
       }
       return selectedTags.some((st) => cTags.includes(st.toLowerCase()));
     });
-  }, [targetType, selectedGroup, selectedTags, tagSelectionType, tagMatchMode, contacts, groupMembers]);
+  }, [targetType, selectedGroups, selectedTags, tagSelectionType, tagMatchMode, contacts, segmentMembers]);
 
   // Pratinjau penerima dikenal/baru untuk sesi pengirim terpilih (langkah 3).
   useEffect(() => {
@@ -909,7 +936,8 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     if (!launchGroup) return;
     setEditingCampaign(null);
     setCampaignName(`Blast ${launchGroup}`);
-    setSelectedGroup(launchGroup);
+    setTargetType('group');
+    setSelectedGroups([launchGroup]);
     setSelectedTemplate('');
     setCampaignOptIn(false);
     setWizardStep(1);
@@ -1017,7 +1045,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
 
     const isTagTarget = camp.targetType === 'tag' || Boolean(camp.groupName?.startsWith('Tag: '));
     setTargetType(isTagTarget ? 'tag' : 'group');
-    setSelectedGroup(!isTagTarget ? (camp.groupName || '') : '');
+    setSelectedGroups(!isTagTarget ? segmenBroadcast(camp) : []);
 
     const campTags = Array.isArray(camp.targetTags)
       ? camp.targetTags
@@ -1051,8 +1079,8 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
       setFormError('Nama broadcast wajib diisi.');
       return;
     }
-    if (targetType === 'group' && !selectedGroup) {
-      setFormError('Pilih target segmen audiens terlebih dahulu.');
+    if (targetType === 'group' && selectedGroups.length === 0) {
+      setFormError('Pilih minimal satu segmen audiens terlebih dahulu.');
       return;
     }
     if (targetType === 'tag' && selectedTags.length === 0) {
@@ -1092,8 +1120,9 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
         // Mode Update Broadcast
         const updatedFields = {
           name: campaignName.trim(),
-          groupName: targetType === 'group' ? selectedGroup : `Tag: ${selectedTags.join(', ')}`,
+          groupName: targetType === 'group' ? labelSegmen(selectedGroups) : `Tag: ${selectedTags.join(', ')}`,
           targetType,
+          targetGroups: targetType === 'group' ? selectedGroups : [],
           targetTags: targetType === 'tag' ? selectedTags : null,
           templateId: finalTemplateId,
           templateTitle: finalTemplateTitle,
@@ -1111,7 +1140,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
         setSelectedTemplate('');
         setManualMessage('');
         setMessageSource('template');
-        setSelectedGroup('');
+        setSelectedGroups([]);
         setSelectedTags([]);
         setTagSelectionType('single');
         setCampaignOptIn(false);
@@ -1130,13 +1159,14 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
           session: sessionLabel,
         }));
 
-        const displayGroup = targetType === 'group' ? selectedGroup : `Tag: ${selectedTags.join(', ')}`;
+        const displayGroup = targetType === 'group' ? labelSegmen(selectedGroups) : `Tag: ${selectedTags.join(', ')}`;
 
         const created = await onCampaignCreate?.({
           name: campaignName.trim(),
           batchId: newBatchId,
           groupName: displayGroup,
           targetType,
+          targetGroups: targetType === 'group' ? selectedGroups : [],
           targetTags: targetType === 'tag' ? selectedTags : null,
           templateId: finalTemplateId,
           templateTitle: finalTemplateTitle,
@@ -1159,7 +1189,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
         setSelectedTemplate('');
         setManualMessage('');
         setMessageSource('template');
-        setSelectedGroup('');
+        setSelectedGroups([]);
         setSelectedTags([]);
         setTagSelectionType('single');
         setCampaignOptIn(false);
@@ -1400,8 +1430,9 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
    */
   const handleLoadSegmentContacts = () => {
     if (!selectedCampaign) return;
-    const { groupName } = selectedCampaign;
-    const members = groupMembers(groupName);
+    const segmen = segmenBroadcast(selectedCampaign);
+    const groupName = segmen.join(', ');
+    const members = segmentMembers(segmen);
 
     if (members.length === 0) {
       setQueueError(`Segmen "${groupName || '-'}" belum punya kontak. Tambahkan kontak lewat halaman Kontak dulu.`);
@@ -1852,6 +1883,11 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
   // kosong.
   const totalQueuePages = Math.max(1, Math.ceil(filteredUnifiedQueue.length / QUEUE_PAGE_SIZE));
   const safeQueuePage = Math.min(queuePage, totalQueuePages);
+
+  // Halaman dijepit supaya tetap sah setelah broadcast dihapus.
+  const totalCampaignPages = Math.max(1, Math.ceil(campaigns.length / campaignPerPage));
+  const safeCampaignPage = Math.min(campaignPage, totalCampaignPages);
+  const pagedCampaigns = campaigns.slice((safeCampaignPage - 1) * campaignPerPage, safeCampaignPage * campaignPerPage);
   const pagedQueue = useMemo(
     () => filteredUnifiedQueue.slice((safeQueuePage - 1) * QUEUE_PAGE_SIZE, safeQueuePage * QUEUE_PAGE_SIZE),
     [filteredUnifiedQueue, safeQueuePage],
@@ -2429,7 +2465,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                 onClick={() => {
                   setEditingCampaign(null);
                   setCampaignName('');
-                  setSelectedGroup(groups[0]?.name || '');
+                  setSelectedGroups([]);
                   setSelectedTemplate(templates[0]?.id || '');
                   setSelectedSessionId('auto_rotate');
                   setCampaignOptIn(false);
@@ -2489,7 +2525,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                 </tr>
               </thead>
               <tbody className="divide-y divide-line">
-                {campaigns.map((camp) => (
+                {pagedCampaigns.map((camp) => (
                   <tr key={camp.id} className="hover:bg-surface-alt/60 transition-colors">
                     <td className="py-3 px-4 font-semibold text-ink text-ink">
                       <div className="flex items-center gap-1.5">
@@ -2647,6 +2683,60 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
               </tbody>
             </table>
           </div>
+
+          {campaigns.length > 0 && (
+            <div className="px-4 py-3 bg-surface-sunken border-t border-line flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-ink-muted">
+              <div className="flex items-center gap-3">
+                <span>
+                  Menampilkan{' '}
+                  <strong className="text-ink font-mono font-semibold">{(safeCampaignPage - 1) * campaignPerPage + 1}</strong>
+                  {' '}-{' '}
+                  <strong className="text-ink font-mono font-semibold">
+                    {Math.min(safeCampaignPage * campaignPerPage, campaigns.length)}
+                  </strong>{' '}
+                  dari <strong className="text-ink font-mono font-semibold">{campaigns.length}</strong> broadcast
+                </span>
+                <select
+                  value={campaignPerPage}
+                  onChange={(e) => {
+                    setCampaignPerPage(Number(e.target.value));
+                    setCampaignPage(1);
+                  }}
+                  className="h-7 px-2 text-[11px] font-mono rounded bg-surface border border-line text-ink cursor-pointer focus:outline-none focus:border-brand"
+                  aria-label="Jumlah broadcast per halaman"
+                >
+                  <option value={10}>10 / hal</option>
+                  <option value={20}>20 / hal</option>
+                  <option value={50}>50 / hal</option>
+                </select>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={safeCampaignPage <= 1}
+                  onClick={() => setCampaignPage(Math.max(1, safeCampaignPage - 1))}
+                  className="h-7 px-2.5 rounded bg-surface border border-line text-ink hover:bg-surface-alt transition disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1 font-medium text-xs cursor-pointer select-none"
+                  aria-label="Halaman sebelumnya"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  <span>Prev</span>
+                </button>
+                <span className="px-2 font-mono text-ink-soft text-xs font-semibold">
+                  {safeCampaignPage} / {totalCampaignPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={safeCampaignPage >= totalCampaignPages}
+                  onClick={() => setCampaignPage(Math.min(totalCampaignPages, safeCampaignPage + 1))}
+                  className="h-7 px-2.5 rounded bg-surface border border-line text-ink hover:bg-surface-alt transition disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1 font-medium text-xs cursor-pointer select-none"
+                  aria-label="Halaman berikutnya"
+                >
+                  <span>Next</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -3589,19 +3679,61 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                   {/* Mode Pilihan Grup */}
                   {targetType === 'group' ? (
                     <div className="space-y-2">
-                      <select
-                        value={selectedGroup}
-                        onChange={(e) => setSelectedGroup(e.target.value)}
-                        disabled={Boolean(editingCampaign)}
-                        className="w-full h-9 px-3 rounded-lg bg-surface border border-line text-xs text-ink focus:outline-none focus:border-brand disabled:opacity-50"
-                      >
-                        <option value="">Pilih segmen audiens...</option>
-                        {groups?.map((g) => (
-                          <option key={g.id} value={g.name}>
-                            {g.name} ({g.count} kontak)
-                          </option>
-                        ))}
-                      </select>
+                      {groups?.length > 0 && (
+                        <>
+                          <div className="flex items-center justify-between text-[10px] text-ink-muted">
+                            <span>
+                              {selectedGroups.length === 0
+                                ? 'Pilih satu atau beberapa segmen.'
+                                : `${selectedGroups.length} segmen dipilih · ${resolvedTargetMembers.length} kontak unik`}
+                            </span>
+                            {!editingCampaign && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSelectedGroups(
+                                    selectedGroups.length === groups.length ? [] : groups.map((g) => g.name),
+                                  )
+                                }
+                                className="text-brand-deep hover:underline cursor-pointer"
+                              >
+                                {selectedGroups.length === groups.length ? 'Kosongkan' : 'Pilih semua'}
+                              </button>
+                            )}
+                          </div>
+                          <div
+                            role="group"
+                            aria-label="Segmen audiens"
+                            className="max-h-48 overflow-y-auto rounded-lg border border-line bg-surface divide-y divide-line"
+                          >
+                            {groups.map((g) => {
+                              const dipilih = selectedGroups.includes(g.name);
+                              return (
+                                <label
+                                  key={g.id}
+                                  className={`flex items-center gap-2.5 px-3 py-2 text-xs ${
+                                    editingCampaign ? 'opacity-60' : 'cursor-pointer hover:bg-surface-alt'
+                                  } ${dipilih ? 'bg-brand-wash/60' : ''}`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    className="accent-brand"
+                                    checked={dipilih}
+                                    disabled={Boolean(editingCampaign)}
+                                    onChange={() =>
+                                      setSelectedGroups((prev) =>
+                                        prev.includes(g.name) ? prev.filter((n) => n !== g.name) : [...prev, g.name],
+                                      )
+                                    }
+                                  />
+                                  <span className="flex-1 min-w-0 truncate text-ink">{g.name}</span>
+                                  <span className="shrink-0 text-[10px] text-ink-faint">{g.count} kontak</span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </>
+                      )}
 
                       {groups?.length === 0 && (
                         <p className="text-[10px] text-honey mt-1">
@@ -4148,7 +4280,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
 
                   const tpl = templates?.find((t) => t.id === selectedTemplate);
                   const targetLabel = targetType === 'group'
-                    ? (selectedGroup || '-')
+                    ? (selectedGroups.join(', ') || '-')
                     : `Tag: ${selectedTags.join(', ') || '-'}`;
 
                   return (
@@ -4259,8 +4391,8 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                           setFormError('Nama broadcast wajib diisi.');
                           return;
                         }
-                        if (targetType === 'group' && !selectedGroup) {
-                          setFormError('Pilih target segmen audiens terlebih dahulu.');
+                        if (targetType === 'group' && selectedGroups.length === 0) {
+                          setFormError('Pilih minimal satu segmen audiens terlebih dahulu.');
                           return;
                         }
                         if (targetType === 'tag' && selectedTags.length === 0) {

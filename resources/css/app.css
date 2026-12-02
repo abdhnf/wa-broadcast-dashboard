@@ -61,6 +61,11 @@
   --color-slate-deep: #38444e;
   --color-slate-wash: #eef2f5;
   --color-slate-line: #c9d3da;
+
+  /* Seri grafik dashboard: berhasil (biru) vs gagal (merah). Hijau-merah gagal
+     uji buta warna deutan, jadi berhasil memakai biru. */
+  --color-chart-ok: #1b6fa8;
+  --color-chart-fail: #b23a2e;
 }
 
 /* Dark mode: override seluruh token Sunset Broadcast agar semua komponen
@@ -109,6 +114,9 @@
   --color-clay-deep: #eab8b2;
   --color-clay-wash: #2e1410;
   --color-clay-line: #642a20;
+
+  --color-chart-ok: #4ca3d9;
+  --color-chart-fail: #e06a5c;
 
   --color-slate: #9aa8b4;
   --color-slate-deep: #c9d3da;

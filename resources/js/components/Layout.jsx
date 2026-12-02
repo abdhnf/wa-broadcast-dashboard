@@ -16,6 +16,7 @@ import {
   Inbox,
 } from 'lucide-react';
 import { ThemeToggle } from './ThemeToggle';
+import { QuotaCard } from './QuotaCard';
 
 const STORAGE_COLLAPSED = 'blast_sidebar_collapsed';
 
@@ -186,8 +187,9 @@ export function Layout({ currentTab, onTabChange, user, onLogout, metrics, child
             {navItems.map((item) => navButton(item, sidebarCollapsed))}
           </nav>
 
-          {/* User info + Logout action di sidebar paling bawah */}
-          <div className="mt-auto w-full pt-3 border-t border-line">
+          {/* Kuota + user info + Logout di sidebar paling bawah */}
+          <div className="mt-auto w-full pt-3 border-t border-line space-y-2">
+            <QuotaCard collapsed={sidebarCollapsed} refreshKey={currentTab} />
             {sidebarCollapsed ? (
               <div className="flex flex-col items-center gap-2">
                 <div
@@ -318,6 +320,10 @@ export function Layout({ currentTab, onTabChange, user, onLogout, metrics, child
                   <span className="text-[10px] text-ink-muted">• Sesi Aktif</span>
                 </div>
               </div>
+            </div>
+
+            <div className="p-3 border-b border-line">
+              <QuotaCard refreshKey={currentTab} />
             </div>
 
             <nav className="p-2 space-y-1">

@@ -202,6 +202,8 @@ export function StandaloneApp() {
       groupName: payload.groupName,
       targetType: payload.targetType,
       targetTags: payload.targetTags,
+      targetGroups: payload.targetGroups,
+      optIn: payload.optIn,
       templateId: payload.templateId,
       templateTitle: payload.templateTitle,
       messageSource: payload.messageSource,
