@@ -36,6 +36,7 @@ import {
   Edit2,
   Type,
   FileEdit,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { Button } from '../components/ui/Button';
 import { Badge } from '../components/ui/Badge';
@@ -77,6 +78,7 @@ import {
 import { renderMessage } from '../lib/utils';
 import { PHONE_ERROR_MESSAGE, isValidPhone, normalizePhone, toPhoneInput } from '../lib/phone';
 import { broadcastTerhenti, hitungSinkron, perluSinkron, sinkronDaftar } from '../lib/sinkronBroadcast';
+import { exportBroadcastXlsx } from '../lib/exportBroadcast';
 import { ContactSearchInput } from '../components/ContactSearchInput';
 import {
   QUEUE_STATUS_OPTIONS,
@@ -1085,6 +1087,41 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
   const handleSinkronManual = async () => {
     const terbaru = await onCampaignsRefresh?.();
     await jalankanSinkronList(Array.isArray(terbaru) ? terbaru : undefined);
+  };
+
+  /**
+   * Export lengkap antrean satu broadcast ke XLSX (ringkasan, semua penerima,
+   * gagal, belum selesai). Data diambil ulang dari wa-api saat tombol diklik,
+   * bukan dari halaman tabel, supaya isinya mencakup seluruh penerima.
+   */
+  const [exportState, setExportState] = useState(null); // { id, teks } | null
+  const exportCtrlRef = useRef(null);
+  useEffect(() => () => exportCtrlRef.current?.abort(), []);
+
+  const handleExportBroadcast = async (camp) => {
+    if (!camp || exportState) return;
+    const ctrl = new AbortController();
+    exportCtrlRef.current = ctrl;
+    setExportState({ id: camp.id, teks: 'Menyiapkan…' });
+    try {
+      const jumlah = await exportBroadcastXlsx(camp, {
+        ambilHalaman: (opsi) => fetchMessages('all', opsi),
+        customFor: resolveRecipientCustom,
+        namaSesi: resolveSessionName,
+        signal: ctrl.signal,
+        onProgres: ({ tahap, n, total }) => {
+          setExportState({
+            id: camp.id,
+            teks: tahap === 'ambil' ? `Mengambil ${n}${total ? `/${total}` : ''}…` : 'Menyusun file…',
+          });
+        },
+      });
+      setExportState({ id: camp.id, teks: `${jumlah} baris diekspor`, selesai: true });
+      setTimeout(() => setExportState((s) => (s?.selesai ? null : s)), 2500);
+    } catch (err) {
+      setExportState(null);
+      if (err?.name !== 'AbortError') alert(`Export gagal: ${err?.message || err}`);
+    }
   };
 
   // Deteksi broadcast yang penyerahannya terhenti sebelum tuntas (misal tab tertutup).
@@ -2550,6 +2587,20 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                 <ChevronLeft className="w-3.5 h-3.5 mr-1" />
                 <span>Daftar Broadcast</span>
               </Button>
+              {selectedCampaign && (
+                <Button
+                  onClick={() => void handleExportBroadcast(selectedCampaign)}
+                  disabled={Boolean(exportState && !exportState.selesai)}
+                  variant="outline"
+                  size="sm"
+                  className="text-xs"
+                  title="Unduh laporan lengkap antrean broadcast ini (XLSX)"
+                  aria-live="polite"
+                >
+                  <FileSpreadsheet className={`w-3.5 h-3.5 mr-1 text-leaf ${exportState && !exportState.selesai ? 'animate-pulse' : ''}`} />
+                  <span>{exportState?.id === selectedCampaign.id ? exportState.teks : 'Export XLSX'}</span>
+                </Button>
+              )}
               {selectedCampaign && (liveQueued > 0 || isRunning || draftCount > 0) && (
                 <Button
                   onClick={() => setIsCancelConfirmOpen(true)}
@@ -2826,6 +2877,19 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                             <span>Edit</span>
                           </Button>
                         )}
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => void handleExportBroadcast(camp)}
+                          disabled={Boolean(exportState && !exportState.selesai)}
+                          className="text-xs h-7 text-ink-muted hover:text-ink"
+                          title="Unduh laporan lengkap antrean broadcast ini (XLSX)"
+                          aria-label={`Export XLSX ${camp.name}`}
+                        >
+                          <FileSpreadsheet className={`w-3 h-3 mr-1 text-leaf ${exportState?.id === camp.id && !exportState.selesai ? 'animate-pulse' : ''}`} />
+                          <span>{exportState?.id === camp.id ? exportState.teks : 'Export'}</span>
+                        </Button>
                         <Button
                           type="button"
                           variant="outline"

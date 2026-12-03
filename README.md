@@ -295,6 +295,13 @@ Dashboard menggunakan sistem autentikasi aman tanpa pendaftaran publik terbuka:
     dan aktivitas 24 jam terakhir (`GET /messages/stats`, bucket per jam yang
     dijumlah per hari lokal). Setiap grafik punya tombol "Lihat tabel".
   - Daftar broadcast di Blast Engine memakai pagination (10/20/50 per halaman).
+  - **Export XLSX** per broadcast (tombol *Export* di daftar broadcast dan *Export XLSX* di
+    tampilan antrean). Data diambil ulang dari wa-api (seluruh pesan batch, 200 per permintaan)
+    dan digabung dengan queue lokal. Isi: sheet *Ringkasan* (info broadcast, hasil per kategori,
+    tingkat berhasil/dibaca, rincian per status & per sesi), *Semua Penerima* (status, sesi,
+    jam masuk/terkirim/diterima/dibaca/gagal, alasan gagal, jumlah percobaan, message ID, isi
+    pesan, variabel personalisasi), serta *Gagal* dan *Belum Selesai* bila ada. Header beku,
+    autofilter, warna per kategori status. Pustaka `exceljs` dimuat hanya saat export.
   - Kuota pengiriman tampil di sidebar di atas info akun, di semua halaman.
 
 - 🔄 **Monitoring Antrean Terpadu (Unified Queue)**:

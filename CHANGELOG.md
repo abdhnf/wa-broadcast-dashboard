@@ -9,6 +9,24 @@ dicatat di sini karena berdampak langsung ke broadcast yang sedang berjalan.
 
 ---
 
+## [Unreleased] — Export XLSX antrean broadcast
+
+Butuh `npm install` (dependency baru `exceljs`). Tidak ada migrasi.
+
+### Added
+
+- Tombol **Export** di tiap baris daftar broadcast dan **Export XLSX** di tampilan antrean.
+  File bergaya berisi sheet Ringkasan (info broadcast, hasil per kategori, tingkat
+  berhasil/dibaca, rincian per status & per sesi), Semua Penerima (status terbaru, sesi, jam
+  tiap status dalam waktu lokal, alasan gagal, jumlah percobaan, message ID, isi pesan,
+  variabel personalisasi), Gagal, dan Belum Selesai. Header beku, autofilter, zebra, warna
+  per kategori status.
+- Data export diambil ulang dari wa-api (seluruh pesan batch, per 200 baris) lalu digabung
+  dengan queue lokal, sehingga draft yang belum diserahkan dan nomor yang hanya ada di wa-api
+  ikut tercantum. `exceljs` dimuat dinamis (chunk terpisah) hanya saat export.
+- Test `tests/js/exportBroadcast.test.js` (penggabungan baris, ringkasan, paging, isi & gaya
+  workbook).
+
 ## [Unreleased] — Bypass darurat kuota penerima baru
 
 Butuh wa-api dengan `PUT /sessions/:id/antiban/kontak-baru-bypass`.
