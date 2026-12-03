@@ -9,6 +9,7 @@ use App\Models\WaTemplate;
 use App\Services\InboxHistory;
 use App\Services\ReverseOtp;
 use App\Services\WaApiClient;
+use App\Services\WebhookOtomatis;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -140,6 +141,7 @@ class CrmController extends Controller
         ];
 
         Cache::put($kunciCache, $user, now()->addSeconds(self::VERIFY_CACHE_SECONDS));
+        WebhookOtomatis::pastikanSetelahRespons($apiKey, $user['id']);
 
         return $user;
     }
@@ -1193,6 +1195,11 @@ class CrmController extends Controller
             'queue.*.custom' => ['nullable'],
             'queue.*.sentAt' => ['nullable', 'string', 'max:50'],
             'queue.*.session' => ['nullable', 'string', 'max:120'],
+            // Tanpa aturan ini validate() membuang messageId/error dari item,
+            // sehingga item yang sudah diserahkan terbaca sebagai draft setelah
+            // reload dan bisa memicu tawaran resume (kirim ganda).
+            'queue.*.messageId' => ['nullable', 'string', 'max:120'],
+            'queue.*.error' => ['nullable', 'string', 'max:1000'],
         ])->validate();
 
         $campaign = WaCampaign::create([
@@ -1259,6 +1266,11 @@ class CrmController extends Controller
             'queue.*.custom' => ['nullable'],
             'queue.*.sentAt' => ['nullable', 'string', 'max:50'],
             'queue.*.session' => ['nullable', 'string', 'max:120'],
+            // Tanpa aturan ini validate() membuang messageId/error dari item,
+            // sehingga item yang sudah diserahkan terbaca sebagai draft setelah
+            // reload dan bisa memicu tawaran resume (kirim ganda).
+            'queue.*.messageId' => ['nullable', 'string', 'max:120'],
+            'queue.*.error' => ['nullable', 'string', 'max:1000'],
         ])->validate();
 
         // Hanya field yang benar-benar dikirim yang diubah, supaya pemanggil bisa

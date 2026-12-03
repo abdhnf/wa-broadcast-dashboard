@@ -9,6 +9,47 @@ dicatat di sini karena berdampak langsung ke broadcast yang sedang berjalan.
 
 ---
 
+## [Unreleased] — Sinkron otomatis status broadcast
+
+Insiden prod 2–3 Des 2026: 10 broadcast tertahan di `in_progress` padahal batch
+wa-api sudah selesai, karena `completed` hanya ditulis browser saat detail
+broadcast dibuka, dan angka diterima/dibaca 0 karena webhook terdaftar di akun
+lain. Butuh wa-api yang punya `GET /api/v1/service/batches/:id/summary` +
+`SERVICE_READ_KEY`. Tidak ada migrasi.
+
+### Added
+
+- Halaman list broadcast menyinkronkan broadcast `in_progress`/`paused` dengan
+  summary wa-api saat dibuka dan lewat tombol **Sinkronkan** (maks. 3 paralel,
+  dibatalkan saat pindah halaman). Indikator "Menyinkronkan…", badge **Perlu
+  dicek** (batch milik akun lain / tidak ditemukan; status tidak diubah) dan
+  **Gagal sinkron** per broadcast.
+- Command `wa:sinkron-broadcast` (`--dry-run`, `--semua`, `--id=*`,
+  `--menit=10`), dijadwalkan tiap 5 menit. Memakai kunci layanan baca-saja
+  `WA_API_SERVICE_KEY` dan mencocokkan pemilik batch (`ownerUserId`) dengan
+  pemilik broadcast sebelum menulis.
+- Webhook `message.status` didaftarkan otomatis ke akun wa-api tiap pengguna saat
+  masuk (`WA_WEBHOOK_URL`), sehingga isolasi per akun tetap terjaga.
+- Test JS `npm run test:js` (node:test, tanpa dependency baru).
+
+### Changed
+
+- Aturan sinkron dipindah ke `lib/sinkronBroadcast.js` dan dipakai halaman list
+  maupun detail. Angka `deliveredCount`/`readCount` kini juga diambil dari summary.
+- Dialog "lanjutkan broadcast terhenti" baru dievaluasi SETELAH sinkron selesai;
+  item yang sudah ada di wa-api tidak dianggap draft, dan broadcast yang gagal
+  sinkron / milik akun lain tidak ditawarkan (anti kirim ganda).
+- Webhook `message.status` tidak lagi menaikkan angka per event bila sinkron
+  server aktif; ia memicu sinkron broadcast terkait (maks. 1×/30 detik).
+
+### Fixed
+
+- `messageId` dan `error` item queue tidak pernah tersimpan (dibuang
+  `validate()`), sehingga setelah reload item yang sudah diserahkan terbaca
+  sebagai draft.
+
+---
+
 ## [Unreleased] — Chatbot dengan balasan template
 
 Butuh wa-api versi yang punya `PUT/DELETE /api/v1/chatbot/templates/:id` dan

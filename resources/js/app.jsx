@@ -172,9 +172,12 @@ export function StandaloneApp() {
 
   const refreshCampaigns = useCallback(async () => {
     try {
-      setCampaigns(await fetchCampaigns());
+      const daftar = await fetchCampaigns();
+      setCampaigns(daftar);
+      return daftar;
     } catch {
       /* halaman terkait menampilkan errornya sendiri */
+      return null;
     }
   }, []);
 
@@ -317,6 +320,7 @@ export function StandaloneApp() {
             templates={templates}
             sessions={sessions}
             campaigns={campaigns}
+            onCampaignsRefresh={refreshCampaigns}
             contacts={contacts}
             launchGroup={blastLaunchGroup}
             onLaunchConsumed={() => setBlastLaunchGroup('')}

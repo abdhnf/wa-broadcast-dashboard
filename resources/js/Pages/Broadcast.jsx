@@ -75,6 +75,7 @@ import {
 } from '../lib/api';
 import { renderMessage } from '../lib/utils';
 import { PHONE_ERROR_MESSAGE, isValidPhone, normalizePhone, toPhoneInput } from '../lib/phone';
+import { broadcastTerhenti, hitungSinkron, perluSinkron, sinkronDaftar } from '../lib/sinkronBroadcast';
 import { ContactSearchInput } from '../components/ContactSearchInput';
 import {
   QUEUE_STATUS_OPTIONS,
@@ -493,7 +494,7 @@ function segmenBroadcast(camp) {
   return camp?.groupName && !camp.groupName.startsWith('Tag: ') ? [camp.groupName] : [];
 }
 
-export function BroadcastPage({ groups, templates, sessions, contacts = [], launchGroup, onLaunchConsumed, onSessionsRefresh, campaigns: initialCampaigns, onCampaignCreate, onCampaignUpdate, onCampaignDelete }) {
+export function BroadcastPage({ groups, templates, sessions, contacts = [], launchGroup, onLaunchConsumed, onSessionsRefresh, campaigns: initialCampaigns, onCampaignsRefresh, onCampaignCreate, onCampaignUpdate, onCampaignDelete }) {
   // Daftar broadcast berasal dari tabel `wa_campaigns` (MySQL, lewat app.jsx),
   // bukan lagi array di dalam memori komponen. Jadi broadcast yang dibuat di sini
   // tetap ada setelah halaman di-refresh atau dibuka dari perangkat lain.
@@ -946,27 +947,74 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     onLaunchConsumed?.();
   }, [launchGroup, onLaunchConsumed]);
 
-  // Deteksi broadcast yang penyerahannya terhenti sebelum tuntas (misal tab tertutup)
-  const interruptedCampaigns = useMemo(() => {
-    return (campaigns || []).filter((camp) => {
-      if (camp.status !== 'in_progress' && camp.status !== 'paused') return false;
-      const q = Array.isArray(camp.queue)
-        ? camp.queue
-        : (typeof camp.queue === 'string'
-            ? (() => { try { return JSON.parse(camp.queue) || []; } catch { return []; } })()
-            : []);
-      return q.some((i) => !i.messageId && (!i.status || i.status === 'draft'));
-    });
-  }, [campaigns]);
+  /**
+   * Sinkron status broadcast di halaman list: sekali saat list dibuka, plus tombol
+   * "Sinkronkan". Tanpa ini, broadcast yang selesai saat tidak dibuka di detail
+   * menggantung di `in_progress`. `hasil` per id dipakai badge "Perlu dicek" dan
+   * deteksi broadcast terhenti di bawah.
+   */
+  const [sinkronList, setSinkronList] = useState({ berjalan: false, siap: false, selesai: 0, total: 0, hasil: {} });
+  const sinkronCtrlRef = useRef(null);
+  const campaignsRef = useRef(campaigns);
+  campaignsRef.current = campaigns;
 
-  // Dialog konfirmasi prompt resume saat pertama kali membuka halaman dan ada broadcast terhenti
+  const jalankanSinkronList = useCallback(async (daftar) => {
+    sinkronCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    sinkronCtrlRef.current = ctrl;
+    const sumber = daftar || campaignsRef.current;
+    const total = sumber.filter(perluSinkron).length;
+    setSinkronList((prev) => ({ ...prev, berjalan: total > 0, siap: total === 0, selesai: 0, total }));
+    if (total === 0) return;
+    const hasil = await sinkronDaftar(sumber, {
+      ambilRingkasan: (id, opsi) => fetchBatchSummary(id, opsi),
+      simpan: (id, patch) => onCampaignUpdate?.(id, patch),
+      signal: ctrl.signal,
+      konkurensi: 3,
+      onProgres: (selesai) => {
+        if (!ctrl.signal.aborted) setSinkronList((prev) => ({ ...prev, selesai }));
+      },
+    });
+    if (ctrl.signal.aborted) return;
+    setSinkronList({ berjalan: false, siap: true, selesai: total, total, hasil });
+  }, [onCampaignUpdate]);
+
+  // List dibuka (pertama kali, atau kembali dari detail) → sinkron sekali.
+  // Pindah ke detail / halaman lain → permintaan yang tersisa dibatalkan.
+  const autoSinkronRef = useRef(false);
   useEffect(() => {
-    if (hasCheckedResumePrompt || sending) return;
+    if (subView !== 'campaigns') {
+      autoSinkronRef.current = false;
+      sinkronCtrlRef.current?.abort();
+      return;
+    }
+    if (autoSinkronRef.current || campaigns.length === 0) return;
+    autoSinkronRef.current = true;
+    void jalankanSinkronList();
+  }, [subView, campaigns.length, jalankanSinkronList]);
+  useEffect(() => () => sinkronCtrlRef.current?.abort(), []);
+
+  const handleSinkronManual = async () => {
+    const terbaru = await onCampaignsRefresh?.();
+    await jalankanSinkronList(Array.isArray(terbaru) ? terbaru : undefined);
+  };
+
+  // Deteksi broadcast yang penyerahannya terhenti sebelum tuntas (misal tab tertutup).
+  // Broadcast ber-batch baru dihitung setelah tersinkron dengan wa-api: item yang
+  // sudah ada di gateway tidak boleh dianggap draft (anti kirim ganda).
+  const interruptedCampaigns = useMemo(
+    () => broadcastTerhenti(campaigns, sinkronList.hasil),
+    [campaigns, sinkronList.hasil]
+  );
+
+  // Dialog konfirmasi resume saat pertama kali membuka halaman, SETELAH sinkron selesai.
+  useEffect(() => {
+    if (hasCheckedResumePrompt || sending || !sinkronList.siap) return;
     if (interruptedCampaigns.length > 0) {
       setPendingResumeCampaign(interruptedCampaigns[0]);
       setHasCheckedResumePrompt(true);
     }
-  }, [interruptedCampaigns, hasCheckedResumePrompt, sending]);
+  }, [interruptedCampaigns, hasCheckedResumePrompt, sending, sinkronList.siap]);
 
   // Guard beforeunload: cegah tab tertutup tanpa sengaja saat loop penyerahan sedang berjalan
   useEffect(() => {
@@ -2058,43 +2106,10 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
       );
 
       // Sinkronkan status riil SELURUH penerima (bukan hanya halaman tabel) ke data broadcast.
-      if (selectedCampaign && Array.isArray(summary?.recipients) && summary.recipients.length > 0) {
-        // Urutan summary dari lama ke baru: baris terakhir per nomor = pesan terbaru (mis. hasil retry).
-        const liveMap = new Map();
-        summary.recipients.forEach((r) => {
-          const k = normalizePhone(r.to);
-          if (k && r.status) liveMap.set(k, r);
-        });
-
-        const rawCampQueue = Array.isArray(selectedCampaign.queue)
-          ? selectedCampaign.queue
-          : (typeof selectedCampaign.queue === 'string'
-              ? (() => { try { return JSON.parse(selectedCampaign.queue) || []; } catch { return []; } })()
-              : []);
-
-        let hasDiff = false;
-        const nextQueue = rawCampQueue.map((item) => {
-          const live = liveMap.get(normalizePhone(item.phone));
-          if (live && (live.status !== item.status || (live.id && live.id !== item.messageId))) {
-            hasDiff = true;
-            return { ...item, status: live.status, messageId: live.id || item.messageId };
-          }
-          return item;
-        });
-
-        const by = summary.byStatus || {};
-        const sCount = QUEUE_SUCCESS_STATUSES.reduce((acc, k) => acc + (Number(by[k]) || 0), 0);
-        const fCount = QUEUE_FAILURE_STATUSES.reduce((acc, k) => acc + (Number(by[k]) || 0), 0);
-        // `done` dari wa-api: tidak ada lagi pesan queued/pending/pacing/sending di batch.
-        // Draft lokal yang belum diserahkan menahan status selesai.
-        const hasLocalDraft = nextQueue.some((i) => !liveMap.has(normalizePhone(i.phone)) && (!i.status || i.status === 'draft'));
-        const allDone = Boolean(summary.done) && !hasLocalDraft && !sending;
-        const nextCampStatus = allDone && !summary.isPaused ? 'completed' : selectedCampaign.status;
-        const countsChanged = sCount !== Number(selectedCampaign.sentCount || 0) || fCount !== Number(selectedCampaign.failedCount || 0);
-
-        if (hasDiff || countsChanged || nextCampStatus !== selectedCampaign.status) {
-          const patch = { sentCount: sCount, failedCount: fCount, status: nextCampStatus };
-          if (hasDiff) patch.queue = nextQueue;
+      // Aturannya sama dengan halaman list (lib/sinkronBroadcast.js).
+      if (selectedCampaign && summary) {
+        const { patch } = hitungSinkron(selectedCampaign, summary, { sending });
+        if (patch) {
           setSelectedCampaign((prev) => (prev ? { ...prev, ...patch } : prev));
           void onCampaignUpdate?.(selectedCampaign.id, patch);
         }
@@ -2461,6 +2476,23 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
             </>
           ) : (
             <>
+              {sinkronList.berjalan && (
+                <span className="inline-flex items-center gap-1.5 text-[11px] text-ink-muted" role="status" aria-live="polite">
+                  <RefreshCw className="w-3 h-3 animate-spin" />
+                  Menyinkronkan… ({sinkronList.selesai}/{sinkronList.total})
+                </span>
+              )}
+              <Button
+                onClick={() => void handleSinkronManual()}
+                disabled={sinkronList.berjalan}
+                variant="outline"
+                size="sm"
+                className="text-xs"
+                title="Muat ulang daftar dan cocokkan status broadcast berjalan dengan wa-api"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 mr-1 ${sinkronList.berjalan ? 'animate-spin' : ''}`} />
+                <span>Sinkronkan</span>
+              </Button>
               <Button
                 onClick={() => {
                   setEditingCampaign(null);
@@ -2533,6 +2565,22 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                         {camp.optIn && (
                           <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-semibold bg-brand-wash text-brand-deep border border-brand-line" title="Ditandai: penerima sudah mengenal nomor pengirim (kuota penerima baru dilonggarkan sesuai setelan sesi)">
                             Penerima mengenal
+                          </span>
+                        )}
+                        {sinkronList.hasil[camp.id]?.status === 'perlu_dicek' && (
+                          <span
+                            className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-semibold bg-honey-wash text-honey-deep border border-honey-line"
+                            title={`${sinkronList.hasil[camp.id].alasan}. Status tidak diubah otomatis; buka detail untuk memeriksa.`}
+                          >
+                            Perlu dicek
+                          </span>
+                        )}
+                        {sinkronList.hasil[camp.id]?.status === 'gagal' && (
+                          <span
+                            className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-semibold bg-surface-sunken text-ink-muted border border-line"
+                            title={`Gagal sinkron: ${sinkronList.hasil[camp.id].alasan}`}
+                          >
+                            Gagal sinkron
                           </span>
                         )}
                       </div>

@@ -208,6 +208,8 @@ Dashboard ini memerlukan sinkronisasi langsung dengan endpoint API gateway [wa-a
 | `WA_API_BASE` | URL internal gateway yang dihubungi oleh backend Laravel | `http://127.0.0.1:3100/api/v1` |
 | `VITE_WA_API_BASE` | URL publik gateway yang dihubungi langsung dari browser pengguna | `http://192.168.1.50:3100/api/v1` |
 | `WA_WEBHOOK_SECRET` | Secret untuk memverifikasi tanda tangan webhook dari wa-api | `whsec_...` |
+| `WA_WEBHOOK_URL` | URL publik penerima webhook. Bila diisi (bersama `WA_WEBHOOK_SECRET`), webhook `message.status` didaftarkan otomatis ke akun wa-api tiap pengguna saat masuk | `https://blast.domain.com/api/wa/webhook` |
+| `WA_API_SERVICE_KEY` | Kunci layanan baca-saja wa-api (sama dengan `SERVICE_READ_KEY` di wa-api, min. 32 karakter) untuk sinkron status broadcast dari server | `openssl rand -hex 32` |
 | `APP_URL` | Domain atau URL akses aplikasi dashboard blast. **Harus bisa dijangkau server wa-api**: URL media template dibentuk dari nilai ini dan diunduh wa-api saat mengirim | `http://192.168.1.50:8085` |
 
 > ⚠️ **Catatan Penting Vite:** Nilai `VITE_WA_API_BASE` ditanam ke dalam file Javascript statis pada saat proses kompilasi (`npm run build`). Jika URL gateway berubah, selalu jalankan ulang `npm run build`.
@@ -244,6 +246,35 @@ dengan `deliveryId` yang sama diabaikan (idempoten).
 > Bila `WA_WEBHOOK_SECRET` kosong, endpoint menolak semua kiriman dengan 503.
 > Ini disengaja: menerima kiriman yang tidak bisa diverifikasi lebih buruk
 > daripada gagal terang-terangan.
+
+### Sinkron Status Broadcast
+
+Status broadcast (`completed`, angka terkirim/diterima/dibaca/gagal) dicocokkan
+dengan summary batch wa-api lewat tiga jalur dengan aturan yang sama
+(`resources/js/lib/sinkronBroadcast.js` dan `app/Services/SinkronBroadcast.php`):
+
+1. **Halaman list broadcast**: sekali saat dibuka dan lewat tombol *Sinkronkan*
+   (maks. 3 permintaan paralel, tanpa polling). Batch yang tidak bisa diakses
+   atau tidak ditemukan ditandai **Perlu dicek** tanpa mengubah statusnya.
+   Dialog "lanjutkan broadcast terhenti" baru muncul setelah sinkron selesai.
+2. **Command server** `php artisan wa:sinkron-broadcast` (terjadwal tiap 5 menit)
+   untuk broadcast `in_progress`/`paused` yang diam lebih dari 10 menit. Butuh
+   `WA_API_SERVICE_KEY` dan cron Laravel:
+
+   ```cron
+   * * * * * cd /path/wa-broadcast-dashboard && php artisan schedule:run >> /dev/null 2>&1
+   ```
+
+3. **Webhook `message.status`**: memicu sinkron broadcast terkait (maks. sekali
+   per 30 detik per broadcast).
+
+Bersih-bersih broadcast lama yang menggantung (jalankan setelah backup DB):
+
+```bash
+php artisan wa:sinkron-broadcast --dry-run --semua   # lihat rencana
+php artisan wa:sinkron-broadcast --semua             # terapkan
+php artisan wa:sinkron-broadcast --id=21 --id=22     # broadcast tertentu
+```
 
 ### Alur Autentikasi Magic Launch Token & PIN
 Dashboard menggunakan sistem autentikasi aman tanpa pendaftaran publik terbuka:

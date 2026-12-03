@@ -61,6 +61,22 @@ return [
         'webhook_secret' => env('WA_WEBHOOK_SECRET', ''),
 
         /*
+         * URL publik penerima webhook dashboard (mis.
+         * https://blast.example/api/wa/webhook). Bila diisi bersama
+         * WA_WEBHOOK_SECRET, webhook `message.status` didaftarkan otomatis ke
+         * akun wa-api setiap pengguna saat masuk — wa-api hanya mengirim event
+         * ke webhook milik pemilik sesi. Kosong = pendaftaran otomatis mati.
+         */
+        'webhook_url' => env('WA_WEBHOOK_URL', ''),
+
+        /*
+         * Kunci layanan BACA-SAJA ke wa-api (= SERVICE_READ_KEY di wa-api, min.
+         * 32 karakter). Dipakai command `wa:sinkron-broadcast` untuk membaca
+         * summary batch tanpa API key pengguna. Kosong = sinkron server mati.
+         */
+        'service_key' => env('WA_API_SERVICE_KEY', ''),
+
+        /*
          * Riwayat Inbox dari wa-api.
          *
          * Pesan masuk dibaca dari arsip `/inbound` dan pesan keluar dari

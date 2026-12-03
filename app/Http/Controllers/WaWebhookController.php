@@ -4,7 +4,9 @@ namespace App\Http\Controllers;
 
 use App\Models\WaCampaign;
 use App\Services\ReverseOtp;
+use App\Services\SinkronBroadcast;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
@@ -275,6 +277,25 @@ class WaWebhookController extends Controller
 
         $campaign = WaCampaign::where('batch_id', $batchId)->first();
         if (! $campaign) {
+            return;
+        }
+
+        // Sinkron server aktif: angka & status completed diambil ulang dari
+        // summary wa-api (satu sumber kebenaran, aturan sama dengan browser),
+        // bukan dinaikkan per event. Dibatasi sekali per 30 detik per broadcast
+        // dan dijalankan setelah respons supaya webhook tetap cepat dijawab.
+        if (SinkronBroadcast::aktif()) {
+            if (in_array($campaign->status, ['in_progress', 'paused'], true)
+                && Cache::add('wa_sinkron_broadcast:'.$campaign->id, true, 30)) {
+                $id = $campaign->id;
+                app()->terminating(function () use ($id) {
+                    $b = WaCampaign::find($id);
+                    if ($b && in_array($b->status, ['in_progress', 'paused'], true)) {
+                        app(SinkronBroadcast::class)->sinkron($b);
+                    }
+                });
+            }
+
             return;
         }
 
