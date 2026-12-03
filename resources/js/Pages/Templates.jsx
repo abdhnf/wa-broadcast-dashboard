@@ -23,7 +23,7 @@ import {
 import { WhatsAppFormattingToolbar } from '../components/WhatsAppFormattingToolbar';
 import { MediaUploadField } from '../components/MediaUploadField';
 import { WhatsAppBubblePreview } from '../components/WhatsAppBubblePreview';
-import { createTemplate, deleteTemplate, fetchTemplates, updateTemplate, uploadTemplateMedia } from '../lib/api';
+import { createTemplate, deleteTemplate, fetchChatbotFlows, fetchTemplates, updateTemplate, uploadTemplateMedia } from '../lib/api';
 
 /**
  * URL unggahan sementara wa-api (`/api/v1/media/<id>`), dihapus otomatis
@@ -38,6 +38,10 @@ export function TemplatesPage({ onTemplatesChange, contacts = [] }) {
   const [templates, setTemplates] = useState([]);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
+  // Hasil sinkron ke aturan chatbot (bukan galat: template sudah tersimpan).
+  const [infoMsg, setInfoMsg] = useState('');
+  // templateId → jumlah aturan chatbot yang memakainya.
+  const [pakaiBot, setPakaiBot] = useState(() => new Map());
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [previewTemplate, setPreviewTemplate] = useState(null);
   const [previewContactId, setPreviewContactId] = useState('');
@@ -63,6 +67,15 @@ export function TemplatesPage({ onTemplatesChange, contacts = [] }) {
     setErrorMsg('');
     try {
       setTemplates(await fetchTemplates({ signal }));
+      // Pemakaian di chatbot hanya pelengkap: gagal dimuat tidak menggagalkan
+      // daftar template (mis. akun tanpa akses chatbot atau wa-api lambat).
+      fetchChatbotFlows({ signal })
+        .then((flows) => {
+          const m = new Map();
+          flows.forEach((f) => { if (f.templateId) m.set(String(f.templateId), (m.get(String(f.templateId)) || 0) + 1); });
+          setPakaiBot(m);
+        })
+        .catch(() => {});
     } catch (err) {
       setErrorMsg(err?.message || 'Gagal memuat template.');
     } finally {
@@ -156,7 +169,9 @@ export function TemplatesPage({ onTemplatesChange, contacts = [] }) {
     setErrorMsg('');
     try {
       if (editingId) {
-        const updated = await updateTemplate(editingId, payload);
+        const { template: updated, chatbot } = await updateTemplate(editingId, payload);
+        if (chatbot?.error) setInfoMsg(chatbot.error);
+        else if (chatbot?.updated) setInfoMsg(`Balasan ${chatbot.updated} aturan chatbot ikut diperbarui.`);
         if (updated) {
           setTemplates((prev) => prev.map((t) => (t.id === editingId ? updated : t)));
           void onTemplatesChange?.();
@@ -177,8 +192,15 @@ export function TemplatesPage({ onTemplatesChange, contacts = [] }) {
 
   const handleDeleteTemplate = async (id) => {
     setErrorMsg('');
+    setInfoMsg('');
+    const dipakai = pakaiBot.get(String(id)) || 0;
+    if (dipakai > 0 && !window.confirm(`Template ini dipakai ${dipakai} aturan chatbot. Aturan itu akan dinonaktifkan sampai diberi template pengganti. Tetap hapus?`)) {
+      return;
+    }
     try {
-      await deleteTemplate(id);
+      const res = await deleteTemplate(id);
+      if (res?.chatbot?.error) setInfoMsg(res.chatbot.error);
+      else if (res?.chatbot?.disabled) setInfoMsg(`${res.chatbot.disabled} aturan chatbot yang memakai template ini dinonaktifkan. Pilih template pengganti di menu Chatbot.`);
       setTemplates((prev) => prev.filter((t) => t.id !== id));
       void onTemplatesChange?.();
     } catch (err) {
@@ -210,6 +232,13 @@ export function TemplatesPage({ onTemplatesChange, contacts = [] }) {
       {errorMsg && !isModalOpen && (
         <div className="p-3 rounded-lg bg-clay-wash dark:bg-rose-950/30 border border-clay-line dark:border-rose-900/60 text-xs text-clay-deep">
           {errorMsg}
+        </div>
+      )}
+
+      {infoMsg && (
+        <div role="status" className="flex items-start justify-between gap-3 p-3 rounded-lg bg-sea-wash border border-sea-line text-xs text-sea-deep">
+          <span>{infoMsg}</span>
+          <button type="button" onClick={() => setInfoMsg('')} className="shrink-0 underline">Tutup</button>
         </div>
       )}
 
@@ -250,6 +279,14 @@ export function TemplatesPage({ onTemplatesChange, contacts = [] }) {
                     </td>
                     <td className="py-3 px-4 font-semibold text-ink text-ink">
                       {tpl.title}
+                      {pakaiBot.get(String(tpl.id)) > 0 && (
+                        <span
+                          className="ml-1.5 inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded bg-brand-wash text-brand-deep border border-brand-line align-middle"
+                          title="Dipakai sebagai balasan chatbot; perubahan template ikut mengubah balasannya."
+                        >
+                          Chatbot ×{pakaiBot.get(String(tpl.id))}
+                        </span>
+                      )}
                     </td>
                     <td className="py-3 px-4">
                       {isLocation ? (

@@ -323,12 +323,42 @@ export function createTemplate(template) {
   return crmFetch('/templates', { method: 'POST', body: template }).then((res) => res?.template);
 }
 
+/**
+ * Ubah template. `chatbot` berisi hasil sinkron ke aturan chatbot wa-api yang
+ * memakai template ini: `{ updated }` bila berhasil, `{ error }` bila wa-api
+ * tidak terjangkau (template tetap tersimpan).
+ */
 export function updateTemplate(id, template) {
-  return crmFetch(`/templates/${encodeURIComponent(id)}`, { method: 'PATCH', body: template }).then((res) => res?.template);
+  return crmFetch(`/templates/${encodeURIComponent(id)}`, { method: 'PATCH', body: template })
+    .then((res) => ({ template: res?.template, chatbot: res?.chatbot ?? null }));
 }
 
+/** Hapus template. `chatbot` berisi `{ disabled, total }` atau `{ error }`. */
 export function deleteTemplate(id) {
   return crmFetch(`/templates/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+// ---------------- Chatbot (aturan balas otomatis di wa-api) ----------------
+
+export function fetchChatbotFlows({ signal } = {}) {
+  return apiFetch('/chatbot/flows', { signal }).then((res) => res?.flows ?? []);
+}
+
+export function createChatbotFlow(flow) {
+  return apiFetch('/chatbot/flows', { method: 'POST', body: flow }).then((res) => res?.flow);
+}
+
+export function updateChatbotFlow(id, patch) {
+  return apiFetch(`/chatbot/flows/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch });
+}
+
+export function deleteChatbotFlow(id) {
+  return apiFetch(`/chatbot/flows/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+/** Simulasi: aturan mana yang menjawab teks ini. Tidak mengirim apa pun. */
+export function testChatbot({ sessionId, text }) {
+  return apiFetch('/chatbot/test', { method: 'POST', body: { sessionId, text } });
 }
 
 export function fetchCampaigns({ signal } = {}) {

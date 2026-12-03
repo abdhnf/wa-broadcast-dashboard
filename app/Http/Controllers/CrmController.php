@@ -815,6 +815,9 @@ class CrmController extends Controller
 
         return response()->json([
             'template' => $this->templatePayload($template),
+            // Aturan chatbot wa-api menyimpan salinan isi template; salinan itu
+            // diperbarui di sini supaya bot tidak terus mengirim isi lama.
+            'chatbot' => $this->sinkronChatbot($request, $template),
         ]);
     }
 
@@ -833,7 +836,109 @@ class CrmController extends Controller
         $template->delete();
         $this->hapusMediaLokal($mediaLama, $user['id']);
 
-        return response()->json(['success' => true]);
+        // Aturan chatbot yang memakai template ini dinonaktifkan di wa-api,
+        // bukan dihapus: operator cukup memilih template pengganti.
+        $hasil = $this->panggilWaApi($request, 'DELETE', '/chatbot/templates/'.rawurlencode((string) $id));
+        $chatbot = $hasil['status'] === 200
+            ? ['disabled' => (int) ($hasil['data']['disabled'] ?? 0), 'total' => (int) ($hasil['data']['total'] ?? 0)]
+            : ['error' => 'Template terhapus, tetapi aturan chatbot yang memakainya belum dinonaktifkan (wa-api: '.$this->labelStatus($hasil['status']).'). Nonaktifkan manual di halaman Chatbot.'];
+
+        return response()->json(['success' => true, 'chatbot' => $chatbot]);
+    }
+
+    // ----------------------------------------------------------------- Chatbot
+
+    /**
+     * Isi template dalam bentuk balasan chatbot wa-api (`replyMessage`).
+     *
+     * Padanan JS-nya `balasanDariTemplate()` di resources/js/lib/chatbot.js —
+     * dipakai saat aturan dibuat dari halaman Chatbot. Keduanya harus
+     * menghasilkan bentuk yang sama.
+     */
+    public static function balasanChatbot(WaTemplate $t): array
+    {
+        if ($t->message_type === 'media') {
+            return [
+                'type' => 'media',
+                'mediaUrl' => $t->media_url,
+                'mediaType' => $t->media_type ?: 'image',
+                'fileName' => $t->file_name ?: null,
+                'text' => $t->content !== '' ? $t->content : null,
+            ];
+        }
+        if ($t->message_type === 'location') {
+            $loc = is_array($t->location) ? $t->location : [];
+
+            return [
+                'type' => 'location',
+                'location' => [
+                    'latitude' => (float) ($loc['latitude'] ?? 0),
+                    'longitude' => (float) ($loc['longitude'] ?? 0),
+                    'name' => ($loc['name'] ?? '') !== '' ? $loc['name'] : null,
+                    'address' => ($loc['address'] ?? '') !== '' ? $loc['address'] : null,
+                ],
+            ];
+        }
+
+        return ['type' => 'text', 'text' => $t->content];
+    }
+
+    /** Perbarui salinan isi template pada aturan chatbot wa-api. */
+    private function sinkronChatbot(Request $request, WaTemplate $template): array
+    {
+        $hasil = $this->panggilWaApi($request, 'PUT', '/chatbot/templates/'.rawurlencode((string) $template->id), [
+            'title' => $template->title,
+            'replyMessage' => self::balasanChatbot($template),
+        ]);
+        if ($hasil['status'] === 200) {
+            return ['updated' => (int) ($hasil['data']['updated'] ?? 0)];
+        }
+
+        return ['error' => 'Template tersimpan, tetapi aturan chatbot yang memakainya belum ikut diperbarui (wa-api: '
+            .$this->labelStatus($hasil['status']).'). Simpan ulang template untuk mencoba lagi.'];
+    }
+
+    private function labelStatus(int $status): string
+    {
+        return $status === 0 ? 'tidak terjangkau' : 'HTTP '.$status;
+    }
+
+    /**
+     * Panggil wa-api atas nama pengguna, dengan API key dari permintaan ini.
+     *
+     * `protected` supaya tes bisa menggantinya tanpa jaringan, sama seperti
+     * resolveUser(). Tidak pernah melempar: kegagalan sinkronisasi tidak boleh
+     * membatalkan perubahan template yang sudah tersimpan.
+     *
+     * @return array{status:int, data:mixed}
+     */
+    protected function panggilWaApi(Request $request, string $method, string $path, ?array $body = null): array
+    {
+        $apiKey = trim((string) $request->header('X-API-Key', ''));
+        $base = rtrim((string) (config('services.wa_api.base') ?: ''), '/');
+        if ($apiKey === '' || $base === '') {
+            return ['status' => 0, 'data' => null];
+        }
+
+        $header = ['X-API-Key: '.$apiKey, 'Accept: application/json'];
+        $ch = curl_init($base.$path);
+        $opsi = [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CUSTOMREQUEST => $method,
+            CURLOPT_TIMEOUT => self::VERIFY_TIMEOUT,
+            CURLOPT_CONNECTTIMEOUT => self::VERIFY_TIMEOUT,
+        ];
+        if ($body !== null) {
+            $opsi[CURLOPT_POSTFIELDS] = json_encode($body);
+            $header[] = 'Content-Type: application/json';
+        }
+        $opsi[CURLOPT_HTTPHEADER] = $header;
+        curl_setopt_array($ch, $opsi);
+        $isi = curl_exec($ch);
+        $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+
+        return ['status' => $status, 'data' => is_string($isi) ? json_decode($isi, true) : null];
     }
 
     /** Bentuk keluaran template, dipakai daftar, simpan, dan ubah. */

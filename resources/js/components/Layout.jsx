@@ -14,6 +14,7 @@ import {
   PanelLeftClose,
   LayoutDashboard,
   Inbox,
+  Bot,
 } from 'lucide-react';
 import { ThemeToggle } from './ThemeToggle';
 import { QuotaCard } from './QuotaCard';
@@ -26,6 +27,7 @@ const navItems = [
   { id: 'contacts', label: 'Contacts', icon: Users, badgeKey: 'contactsTotal', desc: 'Database nomor' },
   { id: 'groups', label: 'Segments', icon: FolderKanban, badgeKey: 'groupsTotal', desc: 'Grup audiens' },
   { id: 'inbox', label: 'Inbox', icon: Inbox, desc: 'Pesan masuk' },
+  { id: 'chatbot', label: 'Chatbot', icon: Bot, desc: 'Balas otomatis' },
   { id: 'templates', label: 'Templates', icon: FileText, badgeKey: 'templatesTotal', desc: 'Pustaka pesan' },
   { id: 'playground', label: 'Playground', icon: Terminal, desc: 'Simulator endpoint' },
   { id: 'settings', label: 'Info Koneksi', icon: Settings, desc: 'Gateway, akun, dan alamat integrasi' },
@@ -270,7 +272,7 @@ export function Layout({ currentTab, onTabChange, user, onLogout, metrics, child
             onClick={() => setDrawerOpen(true)}
             aria-expanded={drawerOpen}
             aria-controls="blast-mobile-drawer"
-            className={['templates', 'playground', 'settings'].includes(currentTab) ? '!text-brand-deep !bg-brand-wash' : undefined}
+            className={['inbox', 'chatbot', 'templates', 'playground', 'settings'].includes(currentTab) ? '!text-brand-deep !bg-brand-wash' : undefined}
           >
             <Menu className="w-5 h-5" />
             <span>Menu</span>

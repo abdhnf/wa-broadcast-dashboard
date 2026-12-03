@@ -9,6 +9,33 @@ dicatat di sini karena berdampak langsung ke broadcast yang sedang berjalan.
 
 ---
 
+## [Unreleased] — Chatbot dengan balasan template
+
+Butuh wa-api versi yang punya `PUT/DELETE /api/v1/chatbot/templates/:id` dan
+`replyMessage` di aturan chatbot. Deploy wa-api dulu. Tidak ada migrasi.
+
+### Added
+
+- Menu **Chatbot**: daftar aturan balas otomatis di wa-api (pemicu, balasan, prioritas, sakelar
+  aktif), tambah/ubah aturan kata kunci dengan balasan **dari template** (teks, media, lokasi,
+  dengan pratinjau) atau teks manual, hapus, dan "Coba aturan" (simulasi tanpa mengirim).
+  Alur bertingkat ditampilkan saja; diubah di panel wa-api. Aturan yang templatenya sudah
+  dihapus ditandai "Template dihapus".
+- Templates: penanda "Chatbot ×N" untuk template yang dipakai bot; hapus template yang dipakai
+  meminta konfirmasi.
+
+### Changed
+
+- Ubah template memperbarui salinan isinya di aturan chatbot wa-api
+  (`PUT /chatbot/templates/:id`); hapus template menonaktifkan aturan yang memakainya. Bila
+  wa-api tidak terjangkau, template tetap tersimpan dan respons membawa `chatbot.error`
+  yang ditampilkan di halaman Templates.
+
+### Fixed
+
+- `file_name` template tidak pernah tersimpan (kolom tidak ada di `$fillable`), sehingga
+  dokumen terkirim tanpa nama berkas aslinya.
+
 ## [Unreleased] — Multi segmen, pagination broadcast, dashboard bergrafik
 
 Perlu `php artisan migrate` (kolom baru `wa_campaigns.target_groups`).

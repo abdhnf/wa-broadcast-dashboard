@@ -7,6 +7,7 @@ import { ContactsPage } from './Pages/Contacts';
 import { GroupsPage } from './Pages/Groups';
 import { InboxPage } from './Pages/Inbox';
 import { TemplatesPage } from './Pages/Templates';
+import { ChatbotPage } from './Pages/Chatbot';
 import { BroadcastPage } from './Pages/Broadcast';
 import { PlaygroundPage } from './Pages/Playground';
 import { SettingsPage } from './Pages/Settings';
@@ -304,6 +305,9 @@ export function StandaloneApp() {
           />
         )}
         {currentTab === 'inbox' && <InboxPage />}
+        {currentTab === 'chatbot' && (
+          <ChatbotPage templates={templates} sessions={sessions} onTemplatesRefresh={refreshTemplates} />
+        )}
         {currentTab === 'templates' && (
           <TemplatesPage contacts={contacts} onTemplatesChange={refreshTemplates} />
         )}
