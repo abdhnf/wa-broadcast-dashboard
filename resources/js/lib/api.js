@@ -611,6 +611,18 @@ export function updateAntiBanSettings(sessionId, patch) {
 }
 
 /**
+ * Bypass darurat kuota kontak baru di wa-api, berbatas waktu (1-24 jam).
+ * `batchId` membatasinya ke satu broadcast (disarankan); kosong = semua pesan
+ * sesi. Lonjakan blokir, awal pemanasan, dan sanksi 463/475 tetap menahan.
+ */
+export function setKontakBaruBypass(sessionId, { enabled, jam, batchId, alasan } = {}) {
+  return apiFetch(`/sessions/${encodeURIComponent(sessionId)}/antiban/kontak-baru-bypass`, {
+    method: 'PUT',
+    body: enabled ? { enabled: true, jam, batchId: batchId || null, alasan: alasan || null } : { enabled: false },
+  });
+}
+
+/**
  * Status "dikenal" sejumlah nomor bagi satu sesi (wa-api, maks 1000 per
  * panggilan): `sumber` 'inbox' (pernah mengirim pesan ke sesi ini),
  * 'tctoken' (punya token kontak tepercaya WhatsApp) atau null (kontak baru).

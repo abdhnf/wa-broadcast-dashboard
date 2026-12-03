@@ -9,6 +9,21 @@ dicatat di sini karena berdampak langsung ke broadcast yang sedang berjalan.
 
 ---
 
+## [Unreleased] — Bypass darurat kuota penerima baru
+
+Butuh wa-api dengan `PUT /sessions/:id/antiban/kontak-baru-bypass`.
+
+### Added
+
+- Halaman Blast: saat broadcast tertahan kuota penerima baru, banner jeda menawarkan **Bypass
+  darurat** (1, 4, atau 24 jam, alasan opsional). Berlaku hanya untuk broadcast yang dibuka, di
+  semua sesi sasaran, dan mati sendiri. Kartu "Penerima baru hari ini" menampilkan status bypass
+  dan tombol "Matikan bypass", atau "Bypass darurat sekarang…" untuk menyalakannya sebelum tertahan.
+- Wizard broadcast langkah 3: opsi **Bypass darurat kuota penerima baru** (lama + alasan). Rencana
+  disimpan di browser per broadcast dan baru dinyalakan saat **Mulai Blast**, supaya batas waktunya
+  dihitung dari mulai kirim. Kalau gagal dinyalakan, broadcast tetap jalan dengan kuota biasa.
+- Pratinjau "Status penerima" di wizard menyebut bypass yang aktif atau yang direncanakan.
+
 ## [Unreleased] — Sinkron otomatis status broadcast
 
 Insiden prod 2–3 Des 2026: 10 broadcast tertahan di `in_progress` padahal batch

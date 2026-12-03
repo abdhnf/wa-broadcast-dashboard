@@ -60,6 +60,7 @@ import {
   fetchAntiBanSettings,
   updateAntiBanPreset,
   updateAntiBanSettings,
+  setKontakBaruBypass,
   fetchMessages,
   fetchQueueStatus,
   pauseQueue,
@@ -227,7 +228,7 @@ function TombolAksi({ label, onClick, disabled, sibuk, ikon: Ikon, nada, putar }
  * - dicentang tetapi kelonggaran dicabut (463/475, rasio balasan rendah): kuota biasa.
  * Pemakaian hari ini (semua broadcast sesi itu) mengurangi sisa kuota.
  */
-function RingkasanPenerimaDikenal({ pratinjau, autoRotate, optIn, targetCount }) {
+function RingkasanPenerimaDikenal({ pratinjau, autoRotate, optIn, targetCount, batchId = null, rencanaBypass = null }) {
   if (targetCount === 0) return null;
   const bungkus = (isi) => (
     <div className="p-2 rounded-lg bg-surface border border-line text-[11px]">
@@ -267,8 +268,14 @@ function RingkasanPenerimaDikenal({ pratinjau, autoRotate, optIn, targetCount })
     sumberKuota = optIn && kd && !kd.kelonggaranAktif ? `kelonggaran dicabut: ${kd.alasanDicabut}` : 'kuota penerima baru biasa';
   }
 
+  // Bypass yang sedang aktif di wa-api dan berlaku untuk broadcast ini.
+  const bypassAktif = kb.bypass?.aktif && (!kb.bypass.batchId || kb.bypass.batchId === batchId) ? kb.bypass : null;
   let perkiraan = null;
-  if (r.baru > 0 && kuota) {
+  if (r.baru > 0 && kuota && (bypassAktif || rencanaBypass)) {
+    perkiraan = bypassAktif
+      ? 'Kuota penerima baru dilewati selama bypass darurat aktif.'
+      : `Bypass darurat ${rencanaBypass.jam} jam akan dinyalakan saat broadcast mulai dikirim; kuota penerima baru dilewati selama itu.`;
+  } else if (r.baru > 0 && kuota) {
     const sisa = Math.max(0, kuota.hari - (kb.terpakaiHari ?? 0));
     if (kuota.hari <= 0) perkiraan = 'Penerima baru sedang tidak diizinkan; pesan ke mereka tertahan.';
     else if (r.baru <= sisa) perkiraan = `Semua penerima baru muat di sisa kuota hari ini (${sisa}).`;
@@ -286,6 +293,9 @@ function RingkasanPenerimaDikenal({ pratinjau, autoRotate, optIn, targetCount })
         {perkiraan ? ` ${perkiraan}` : ''}
         {pratinjau.tokenDiperiksa === false ? ' Sesi tidak aktif, jadi token belum bisa dicek; penerima dikenal mungkin lebih banyak.' : ''}
       </span>
+      {kb.bypass?.aktif && (
+        <span className="text-honey text-[10px] block mt-0.5">{teksBypassAktif(kb.bypass, batchId)}</span>
+      )}
     </>
   );
 }
@@ -320,6 +330,44 @@ function sisaJedaDetik(live, sekarangServer) {
  * Fallback `camp_<id>` dipilih karena itu nilai yang SUDAH tersimpan di gateway
  * untuk broadcast lama (mis. `camp_7`), jadi riwayat pengiriman tidak terputus.
  */
+/**
+ * Rencana bypass darurat kuota penerima baru per broadcast (batchId → { jam, alasan }).
+ *
+ * Disimpan di browser, bukan langsung dinyalakan di wa-api: bypass berbatas
+ * waktu, jadi hitungannya harus mulai saat broadcast benar-benar dikirim
+ * (Mulai Blast), bukan saat wizard disimpan.
+ */
+const KUNCI_RENCANA_BYPASS = 'blast_rencana_bypass_kb';
+function bacaRencanaBypass(batchId) {
+  if (!batchId) return null;
+  try {
+    const semua = JSON.parse(localStorage.getItem(KUNCI_RENCANA_BYPASS) || '{}');
+    const r = semua?.[batchId];
+    return r && [1, 4, 24].includes(r.jam) ? { jam: r.jam, alasan: String(r.alasan || '') } : null;
+  } catch {
+    return null;
+  }
+}
+function simpanRencanaBypass(batchId, rencana) {
+  if (!batchId) return;
+  try {
+    const semua = JSON.parse(localStorage.getItem(KUNCI_RENCANA_BYPASS) || '{}') || {};
+    if (rencana) semua[batchId] = { jam: rencana.jam, alasan: rencana.alasan || '' };
+    else delete semua[batchId];
+    localStorage.setItem(KUNCI_RENCANA_BYPASS, JSON.stringify(semua));
+  } catch {
+    // penyimpanan browser penuh/diblokir: rencana tidak tersimpan, bukan galat fatal
+  }
+}
+
+/** Teks status bypass yang sedang aktif di wa-api, relatif terhadap broadcast `batchId`. */
+function teksBypassAktif(bypass, batchId) {
+  if (!bypass?.aktif) return '';
+  const jam = new Date(bypass.sampai).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+  const untuk = !bypass.batchId ? 'semua broadcast' : bypass.batchId === batchId ? 'broadcast ini' : `broadcast lain (${bypass.batchId})`;
+  return `Bypass darurat aktif sampai ${jam} untuk ${untuk}.`;
+}
+
 const resolveBatchId = (campaign) =>
   campaign?.batchId || (campaign?.id != null ? `camp_${campaign.id}` : null);
 
@@ -604,6 +652,11 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
   const [antibanSessionId, setAntibanSessionId] = useState(null);
   const [savingJamKirim, setSavingJamKirim] = useState(false);
   const [isBypassConfirmOpen, setIsBypassConfirmOpen] = useState(false);
+  // Rencana bypass darurat di wizard: null = tidak direncanakan.
+  const [wizBypass, setWizBypass] = useState(null);
+  // Bypass darurat kuota kontak baru: null = dialog tertutup.
+  const [bypassKbForm, setBypassKbForm] = useState(null);
+  const [savingBypassKb, setSavingBypassKb] = useState(false);
   const [jamKirimForm, setJamKirimForm] = useState(null); // { mulai, selesai } saat modal Atur terbuka
   // loadQueueStatus didefinisikan jauh di bawah; ref ini dipakai handler jam kirim.
   const loadQueueStatusRef = useRef(null);
@@ -698,6 +751,40 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
   const handleConfirmBypass = async () => {
     const ok = await terapkanJamKirim({ bypass: true }, 'Jam kirim diabaikan untuk broadcast');
     if (ok) setIsBypassConfirmOpen(false);
+  };
+
+  /**
+   * Bypass darurat kuota kontak baru untuk broadcast yang sedang dibuka saja
+   * (batchId-nya), di semua sesi sasaran. Broadcast lain tetap ikut kuota.
+   */
+  const terapkanBypassKb = async (aktif) => {
+    const sasaran = sesiSasaranAntiban();
+    if (sasaran.length === 0) {
+      setAntibanFeedback({ type: 'error', text: 'Tidak ada sesi WhatsApp yang sedang terhubung.' });
+      return;
+    }
+    const batchId = resolveBatchId(selectedCampaign) || null;
+    setSavingBypassKb(true);
+    setAntibanFeedback(null);
+    try {
+      await Promise.all(sasaran.map((s) => setKontakBaruBypass(s.id, aktif
+        ? { enabled: true, jam: bypassKbForm?.jam ?? 1, batchId, alasan: bypassKbForm?.alasan?.trim() }
+        : { enabled: false })));
+      setAntibanFeedback({
+        type: 'success',
+        text: aktif
+          ? `Bypass kuota penerima baru aktif ${bypassKbForm?.jam ?? 1} jam ${batchId ? 'untuk broadcast ini' : 'untuk semua broadcast'}; mati sendiri setelahnya.`
+          : 'Bypass kuota penerima baru dimatikan.',
+      });
+      setTimeout(() => setAntibanFeedback(null), 6000);
+      setBypassKbForm(null);
+      await loadAntibanStatus();
+      void loadQueueStatusRef.current?.();
+    } catch (err) {
+      setAntibanFeedback({ type: 'error', text: `Gagal mengubah bypass: ${err?.message || 'Error'}` });
+    } finally {
+      setSavingBypassKb(false);
+    }
   };
 
   const handleOpenJamKirimForm = () => {
@@ -941,6 +1028,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     setSelectedGroups([launchGroup]);
     setSelectedTemplate('');
     setCampaignOptIn(false);
+    setWizBypass(null);
     setWizardStep(1);
     setFormError('');
     setIsWizardOpen(true);
@@ -1109,6 +1197,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     setManualMessage(camp.messageContent || '');
 
     setCampaignOptIn(Boolean(camp.optIn));
+    setWizBypass(bacaRencanaBypass(resolveBatchId(camp)));
     setSelectedSessionId(
       camp.sessionUsed === 'Auto-Rotate Pool' || !camp.sessionUsed ? 'auto_rotate' : (
         sessions?.find((s) => s.name === camp.sessionUsed || s.id === camp.sessionUsed)?.id || camp.sessionUsed
@@ -1180,6 +1269,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
           optIn: campaignOptIn,
         };
         await onCampaignUpdate?.(editingCampaign.id, updatedFields);
+        simpanRencanaBypass(resolveBatchId(editingCampaign), wizBypass);
         if (selectedCampaign?.id === editingCampaign.id) {
           setSelectedCampaign((prev) => (prev ? { ...prev, ...updatedFields } : prev));
         }
@@ -1241,6 +1331,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
         setSelectedTags([]);
         setTagSelectionType('single');
         setCampaignOptIn(false);
+        simpanRencanaBypass(resolveBatchId(created) || newBatchId, wizBypass);
         setIsWizardOpen(false);
         setSelectedCampaign(created);
         setRecipientQueue(created.queue || []);
@@ -1550,12 +1641,32 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
 
     // Pastikan broadcast punya batchId unik yang konsisten
     const activeBatchId = resolveBatchId(selectedCampaign);
+
     isPausedRef.current = false;
     isStoppedRef.current = false;
     setQueuePaused(false);
     setSending(true);
     setBlastProgress({ total: targets.length, current: 0, ok: 0, fail: 0 });
     setQueueError('');
+
+    // Rencana bypass darurat dari wizard dinyalakan SEKARANG, supaya batas
+    // waktunya dihitung dari mulai kirim. Gagal menyalakan tidak menghentikan
+    // broadcast: pesan tetap dikirim dengan kuota biasa.
+    const rencanaBypass = bacaRencanaBypass(activeBatchId);
+    if (rencanaBypass) {
+      const sasaran = sesiSasaranAntiban();
+      try {
+        if (sasaran.length === 0) throw new Error('tidak ada sesi terhubung');
+        await Promise.all(sasaran.map((s) => setKontakBaruBypass(s.id, {
+          enabled: true, jam: rencanaBypass.jam, batchId: activeBatchId, alasan: rencanaBypass.alasan?.trim() || null,
+        })));
+        simpanRencanaBypass(activeBatchId, null);
+        setQueueNotice(`Bypass darurat kuota penerima baru aktif ${rencanaBypass.jam} jam untuk broadcast ini.`);
+        void loadAntibanStatus();
+      } catch (err) {
+        setQueueNotice(`Bypass darurat gagal dinyalakan (${err?.message || 'error'}); broadcast tetap dikirim dengan kuota penerima baru biasa.`);
+      }
+    }
 
     // Status broadcast aktif seketika menjadi in_progress
     const startingCamp = {
@@ -2501,6 +2612,7 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                   setSelectedTemplate(templates[0]?.id || '');
                   setSelectedSessionId('auto_rotate');
                   setCampaignOptIn(false);
+                  setWizBypass(null);
                   setFormError('');
                   setWizardStep(1);
                   setIsWizardOpen(true);
@@ -3126,9 +3238,11 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                     <KartuAturan
                       judul="Penerima baru hari ini"
                       nilai={`${kb.terpakaiHari ?? 0} / ${kb.kuotaHari ?? 0}`}
-                      peringatan={kbHabis || Boolean(kbStop)}
+                      peringatan={kbHabis || Boolean(kbStop) || Boolean(kb.bypass?.aktif)}
                       catatan={
-                        kbStop
+                        kb.bypass?.aktif
+                          ? teksBypassAktif(kb.bypass, resolveBatchId(selectedCampaign))
+                          : kbStop
                           ? `Dihentikan sampai ${kbStop} karena banyak penerima memblokir.`
                           : selectedCampaign?.optIn && kd
                           ? !kd.kelonggaranAktif
@@ -3139,6 +3253,31 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                           : 'Nomor yang belum pernah chat dan tidak punya token kontak tepercaya WhatsApp. Balasan mengembalikan kuota.'
                       }
                     >
+                      {!kb.bypass?.aktif && bacaRencanaBypass(resolveBatchId(selectedCampaign)) && (
+                        <div className="mt-1 text-[10px] text-honey">
+                          Bypass darurat {bacaRencanaBypass(resolveBatchId(selectedCampaign)).jam} jam dinyalakan saat Mulai Blast.
+                        </div>
+                      )}
+                      {!kb.bypass?.aktif && antibanInfo.izin?.bypassKontakBaru && (
+                        <button
+                          type="button"
+                          disabled={savingBypassKb}
+                          onClick={() => setBypassKbForm({ jam: 1, alasan: '' })}
+                          className="mt-1 block text-[10px] font-medium text-brand-deep underline underline-offset-2 disabled:opacity-50 cursor-pointer"
+                        >
+                          Bypass darurat sekarang…
+                        </button>
+                      )}
+                      {kb.bypass?.aktif && (
+                        <button
+                          type="button"
+                          disabled={savingBypassKb}
+                          onClick={() => void terapkanBypassKb(false)}
+                          className="mt-1 text-[10px] font-medium text-honey underline underline-offset-2 disabled:opacity-50 cursor-pointer"
+                        >
+                          {savingBypassKb ? 'Mematikan...' : 'Matikan bypass'}
+                        </button>
+                      )}
                       {kd && antibanInfo.izin?.ubahKontakDitandai !== false && (
                         <label className="mt-1.5 flex items-center gap-1.5 text-[10px] text-ink-muted">
                           <span className="shrink-0">Bertanda:</span>
@@ -3284,6 +3423,23 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                 >
                   <Clock className="w-3 h-3 mr-1" />
                   Abaikan jam kirim
+                </Button>
+              )}
+              {!sessionPauseInfo.pauseBatchOnly
+                && sessionPauseInfo.pauseSource === 'guard'
+                && /kuota kontak (baru|bertanda|berriwayat)/i.test(sessionPauseInfo.reason || '')
+                && antibanInfo?.izin?.bypassKontakBaru
+                && !antibanInfo?.kontakBaru?.bypass?.aktif && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={savingBypassKb}
+                  onClick={() => setBypassKbForm({ jam: 1, alasan: '' })}
+                  className="h-7 text-[11px] shrink-0"
+                >
+                  <Clock className="w-3 h-3 mr-1" />
+                  Bypass darurat
                 </Button>
               )}
               {!sessionPauseInfo.pauseBatchOnly && sessionPauseInfo.pauseSource === 'manual' && sessionPauseInfo.sessionId && (
@@ -4313,6 +4469,54 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                   })()}
                 </div>
 
+                {/* Bypass darurat kuota penerima baru: direncanakan di sini, dinyalakan
+                    saat Mulai Blast supaya batas waktunya dihitung dari mulai kirim. */}
+                {antibanInfo?.izin?.bypassKontakBaru !== false && (
+                  <div className={`rounded-lg border p-2.5 space-y-2 ${wizBypass ? 'border-honey-line bg-honey-wash' : 'border-line bg-surface'}`}>
+                    <label className="flex items-start gap-2.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(wizBypass)}
+                        onChange={(e) => setWizBypass(e.target.checked ? { jam: 1, alasan: '' } : null)}
+                        className="mt-0.5 accent-brand"
+                      />
+                      <span className="text-[11px] text-ink">
+                        <span className="font-semibold block">Bypass darurat kuota penerima baru</span>
+                        <span className="text-[10px] text-ink-muted leading-snug block mt-0.5">
+                          Untuk pengumuman mendesak. Dinyalakan saat broadcast mulai dikirim, hanya untuk broadcast ini, lalu mati
+                          sendiri. Tetap berhenti bila banyak penerima memblokir, di 2 hari pertama pemanasan, atau saat WhatsApp
+                          membatasi (463/475). Jam kirim dan batas pesan per hari tetap berlaku.
+                        </span>
+                      </span>
+                    </label>
+                    {wizBypass && (
+                      <div className="pl-6 grid gap-2 sm:grid-cols-[auto_1fr] sm:items-end">
+                        <fieldset>
+                          <legend className="text-[10px] font-medium text-ink-muted mb-1">Lama</legend>
+                          <div className="flex gap-1.5">
+                            {[1, 4, 24].map((j) => (
+                              <label key={j} className={`flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-[11px] cursor-pointer ${wizBypass.jam === j ? 'border-honey-line bg-surface text-ink font-semibold' : 'border-line'}`}>
+                                <input type="radio" name="wizard-bypass-jam" checked={wizBypass.jam === j} onChange={() => setWizBypass((b) => ({ ...b, jam: j }))} />
+                                {j} jam
+                              </label>
+                            ))}
+                          </div>
+                        </fieldset>
+                        <label className="block min-w-0">
+                          <span className="text-[10px] font-medium text-ink-muted">Alasan (opsional, tercatat)</span>
+                          <input
+                            value={wizBypass.alasan}
+                            maxLength={200}
+                            onChange={(e) => setWizBypass((b) => ({ ...b, alasan: e.target.value }))}
+                            placeholder="mis. Pengumuman perubahan jadwal"
+                            className="mt-0.5 h-10 sm:h-8 w-full rounded-md border border-line bg-surface px-2 text-sm sm:text-[11px]"
+                          />
+                        </label>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {/* Ringkasan Konfirmasi Pre-Flight & Estimasi Selesai */}
                 {(() => {
                   const targetCount = resolvedTargetMembers.length;
@@ -4365,6 +4569,8 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
                         autoRotate={selectedSessionId === 'auto_rotate'}
                         optIn={campaignOptIn}
                         targetCount={targetCount}
+                        batchId={editingCampaign ? resolveBatchId(editingCampaign) : null}
+                        rencanaBypass={wizBypass}
                       />
 
                       <div className="text-[10px] text-ink-muted flex items-start gap-1.5 pt-1">
@@ -4557,6 +4763,58 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
               </Button>
             </DialogFooter>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Bypass darurat kuota kontak baru (hanya broadcast ini) */}
+      <Dialog open={Boolean(bypassKbForm)} onOpenChange={(open) => !savingBypassKb && !open && setBypassKbForm(null)}>
+        <DialogContent className="sm:max-w-md w-[calc(100%-1.5rem)] sm:w-full max-h-[calc(100dvh-1.5rem)] flex flex-col gap-0 p-0 overflow-hidden">
+          <DialogHeader className="shrink-0 px-5 pt-5 pb-3 pr-12 border-b border-line">
+            <DialogTitle>Bypass darurat kuota penerima baru?</DialogTitle>
+          </DialogHeader>
+          <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 text-xs text-ink-soft space-y-3">
+            <p>
+              Broadcast <strong className="text-ink">{selectedCampaign?.name || 'ini'}</strong> tetap dikirim ke penerima baru walau
+              kuota hariannya habis, di{' '}
+              <strong className="text-ink">
+                {targetAntibanSession ? targetAntibanSession.name : `${sesiSasaranAntiban().length} sesi Auto-Rotate`}
+              </strong>. Broadcast lain tetap ikut kuota.
+            </p>
+            <ul className="list-disc pl-4 space-y-0.5 text-ink-muted">
+              <li>Tetap berhenti bila banyak penerima memblokir, di 2 hari pertama pemanasan, atau saat WhatsApp membatasi (463/475).</li>
+              <li>Jam kirim dan batas pesan per hari tetap berlaku.</li>
+              <li>Mati sendiri setelah waktu yang dipilih.</li>
+            </ul>
+            <fieldset>
+              <legend className="mb-1.5 font-semibold text-ink">Lama</legend>
+              <div className="grid grid-cols-3 gap-2">
+                {[1, 4, 24].map((j) => (
+                  <label key={j} className={`flex items-center justify-center gap-1.5 rounded-md border px-2 py-2 cursor-pointer ${bypassKbForm?.jam === j ? 'border-honey-line bg-honey-wash text-ink' : 'border-line'}`}>
+                    <input type="radio" name="bypass-kb-jam" checked={bypassKbForm?.jam === j} onChange={() => setBypassKbForm((f) => ({ ...f, jam: j }))} />
+                    {j} jam
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+            <label className="block space-y-1">
+              <span className="font-semibold text-ink">Alasan <span className="font-normal text-ink-faint">(opsional, tercatat)</span></span>
+              <input
+                value={bypassKbForm?.alasan ?? ''}
+                maxLength={200}
+                onChange={(e) => setBypassKbForm((f) => ({ ...f, alasan: e.target.value }))}
+                placeholder="mis. Pengumuman perubahan jadwal"
+                className="h-10 sm:h-9 w-full rounded-md border border-line bg-surface px-3 text-sm sm:text-xs"
+              />
+            </label>
+          </div>
+          <DialogFooter className="shrink-0 px-5 py-3 pt-3 flex-row justify-end gap-2">
+            <Button type="button" variant="outline" size="sm" disabled={savingBypassKb} onClick={() => setBypassKbForm(null)} className="text-xs">
+              Batal
+            </Button>
+            <Button type="button" size="sm" disabled={savingBypassKb} onClick={() => void terapkanBypassKb(true)} className="text-xs">
+              {savingBypassKb ? 'Menyimpan...' : `Nyalakan ${bypassKbForm?.jam ?? 1} jam`}
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 
