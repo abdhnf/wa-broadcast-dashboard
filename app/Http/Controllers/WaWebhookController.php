@@ -167,6 +167,8 @@ class WaWebhookController extends Controller
                 'message.received' => $this->handleMessageReceived($payload['data'] ?? []),
                 'message.status' => $this->handleMessageStatus($payload['data'] ?? []),
                 'session.status' => $this->handleSessionStatus($payload['data'] ?? []),
+                'queue.stalled' => $this->handleQueueStalled($payload['data'] ?? []),
+                'queue.moved' => $this->handleQueueMoved($payload['data'] ?? []),
                 default => null,
             };
             DB::table('wa_webhook_events')->where('id', $logId)->update([
@@ -353,6 +355,40 @@ class WaWebhookController extends Controller
             'status' => $data['status'] ?? null,
             'reason' => $data['reason'] ?? null,
             'occurred_at' => $data['occurredAt'] ?? null,
+        ]);
+    }
+
+    /**
+     * Antrean sesi tertahan karena sesi terputus (sekali per kejadian putus).
+     * Halaman Blast sudah menampilkan bannernya dari status antrean; di sini
+     * cukup dicatat sebagai peringatan supaya terlihat di log server.
+     */
+    private function handleQueueStalled(array $data): void
+    {
+        Log::warning('Antrean wa-api tertahan: sesi terputus', [
+            'session_id' => $data['sessionId'] ?? null,
+            'status' => $data['status'] ?? null,
+            'needs_action' => $data['needsAction'] ?? null,
+            'since' => $data['since'] ?? null,
+            'pending' => $data['pending'] ?? null,
+            'batch_ids' => $data['batchIds'] ?? [],
+        ]);
+    }
+
+    /**
+     * Antrean dipindah dari sesi yang putus ke sesi lain (otomatis lewat switch
+     * Auto-Rotate atau manual dari banner). Status per pesan tetap disinkronkan
+     * lewat ringkasan batch; event ini hanya dicatat untuk jejak operasional.
+     */
+    private function handleQueueMoved(array $data): void
+    {
+        Log::info('Antrean wa-api dipindah ke sesi lain', [
+            'from_session_id' => $data['fromSessionId'] ?? null,
+            'cause' => $data['cause'] ?? null,
+            'moved' => $data['moved'] ?? null,
+            'by_target' => $data['byTarget'] ?? [],
+            'remaining' => $data['remaining'] ?? null,
+            'batch_ids' => $data['batchIds'] ?? [],
         ]);
     }
 }

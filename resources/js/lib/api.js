@@ -535,6 +535,26 @@ export function fetchQueueStatus(sessionId, { signal } = {}) {
   return apiFetch(`/sessions/${encodeURIComponent(sessionId)}/queue/status`, { signal });
 }
 
+/**
+ * Sambungkan ulang sesi WhatsApp (pemilik sesi). Dipakai saat antrean
+ * tertahan karena sesi terputus; antrean lanjut sendiri setelah tersambung.
+ */
+export function reconnectSession(sessionId) {
+  return apiFetch(`/sessions/${encodeURIComponent(sessionId)}/reconnect`, { method: 'POST', body: {} });
+}
+
+/**
+ * Tindakan darurat: pindahkan pesan broadcast yang menunggu di sesi yang
+ * putus ke sesi lain sekarang. `targetSessionId: 'auto'` = disebar lewat
+ * aturan Auto-Rotate wa-api. `batchId` membatasi ke satu broadcast.
+ */
+export function moveQueue(sessionId, targetSessionId, batchId) {
+  return apiFetch(`/sessions/${encodeURIComponent(sessionId)}/queue/move`, {
+    method: 'POST',
+    body: batchId ? { targetSessionId, batchId } : { targetSessionId },
+  });
+}
+
 export function pauseBatch(batchId, reason) {
   return apiFetch(`/batches/${encodeURIComponent(batchId)}/pause`, {
     method: 'POST',

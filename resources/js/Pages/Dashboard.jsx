@@ -131,6 +131,8 @@ export function DashboardPage({ onNavigate, campaigns = [] }) {
   });
   const [usage, setUsage] = useState(null);
   const [autoRotateEnabled, setAutoRotateEnabled] = useState(false);
+  /** Switch wa-api `pindahSaatPutus` (default mati): antrean sesi yang putus lama dipindah ke nomor lain. */
+  const [pindahSaatPutus, setPindahSaatPutus] = useState(false);
   const [rotateSaving, setRotateSaving] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -189,7 +191,10 @@ export function DashboardPage({ onNavigate, campaigns = [] }) {
       setStats(statsRes || null);
       setPrevStats(prevRes || null);
       setUsage(usageRes);
-      if (rotateRes) setAutoRotateEnabled(Boolean(rotateRes.enabled));
+      if (rotateRes) {
+        setAutoRotateEnabled(Boolean(rotateRes.enabled));
+        setPindahSaatPutus(rotateRes.pindahSaatPutus === true);
+      }
       setLastSync(new Date());
     } catch (err) {
       if (!handleAuthFailure(err)) {
@@ -215,6 +220,20 @@ export function DashboardPage({ onNavigate, campaigns = [] }) {
     } catch (err) {
       setAutoRotateEnabled(previous);
       if (!handleAuthFailure(err)) setError(err?.message || 'Gagal menyimpan pengaturan auto-rotate.');
+    } finally {
+      setRotateSaving(false);
+    }
+  };
+
+  const handleTogglePindahSaatPutus = async (next) => {
+    const previous = pindahSaatPutus;
+    setPindahSaatPutus(next);
+    setRotateSaving(true);
+    try {
+      await updateAutoRotateSettings({ pindahSaatPutus: next });
+    } catch (err) {
+      setPindahSaatPutus(previous);
+      if (!handleAuthFailure(err)) setError(err?.message || 'Gagal menyimpan pengaturan pindah antrean.');
     } finally {
       setRotateSaving(false);
     }
@@ -705,7 +724,8 @@ export function DashboardPage({ onNavigate, campaigns = [] }) {
             </p>
           </div>
 
-          <div className="flex items-center gap-3 bg-shell bg-surface px-3 py-1.5 rounded-lg border border-line border-line">
+          <div className="flex flex-col sm:flex-row gap-2">
+          <div className="flex items-center justify-between gap-3 bg-shell bg-surface px-3 py-1.5 rounded-lg border border-line border-line">
             <div className="flex items-center gap-2">
               <RefreshCw
                 className={`w-3.5 h-3.5 ${autoRotateEnabled ? 'text-brand' : 'text-ink-faint'} ${rotateSaving ? 'animate-spin' : ''}`}
@@ -721,6 +741,26 @@ export function DashboardPage({ onNavigate, campaigns = [] }) {
               </div>
             </div>
             <Switch checked={autoRotateEnabled} onCheckedChange={handleToggleAutoRotate} disabled={rotateSaving} />
+          </div>
+
+          <div className="flex items-center justify-between gap-3 bg-surface px-3 py-1.5 rounded-lg border border-line">
+            <div>
+              <span className="text-[11px] font-semibold text-ink-soft block leading-tight">
+                Pindahkan antrean saat sesi putus
+              </span>
+              <span className="text-[9px] text-ink-faint block max-w-[15rem]">
+                {pindahSaatPutus
+                  ? 'Pesan Auto-Rotate dipindah ke nomor lain setelah 30 menit putus (langsung bila logout)'
+                  : 'Mati: pesan menunggu nomor yang putus'}
+              </span>
+            </div>
+            <Switch
+              checked={pindahSaatPutus}
+              onCheckedChange={handleTogglePindahSaatPutus}
+              disabled={rotateSaving}
+              aria-label="Pindahkan antrean saat sesi putus"
+            />
+          </div>
           </div>
         </div>
 

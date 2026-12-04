@@ -27,6 +27,23 @@ Butuh `npm install` (dependency baru `exceljs`). Tidak ada migrasi.
 - Test `tests/js/exportBroadcast.test.js` (penggabungan baris, ringkasan, paging, isi & gaya
   workbook).
 
+## [Unreleased] — Banner sesi pengirim terputus & pindah antrean
+
+Butuh wa-api dengan field `koneksi`/`tertahanKoneksi` di `GET /sessions/:id/queue/status`, `sesiTertahan` di
+ringkasan batch, `POST /sessions/:id/queue/move`, dan setelan Auto-Rotate `pindahSaatPutus`.
+
+### Added
+
+- Halaman Blast: banner saat sesi pengirim terputus (menyambung ulang, berhenti, atau logout) dengan jumlah pesan
+  menunggu dan tombol **Sambungkan ulang**. Antrean tidak dijeda; broadcast lanjut sendiri setelah tersambung.
+- Banner kini satu per sesi putus yang memegang pesan broadcast (dari `sesiTertahan` ringkasan batch), sehingga
+  broadcast Auto-Rotate juga terpantau. Sebelumnya mode Auto-Rotate hanya memantau sesi pertama yang tersambung.
+- Tindakan darurat di banner: **Scan ulang QR** (membuka panel wa-api langsung ke alur QR sesi itu),
+  **Pindahkan sekarang** (dialog pilih Auto-Rotate atau nomor tertentu; hanya pesan broadcast ini), dan
+  **Jeda broadcast**.
+- Dashboard: switch **Pindahkan antrean saat sesi putus** (default mati) di samping Auto-Rotate Sesi.
+- Webhook `queue.stalled` dicatat sebagai peringatan dan `queue.moved` sebagai info di log.
+
 ## [Unreleased] — Bypass darurat kuota penerima baru
 
 Butuh wa-api dengan `PUT /sessions/:id/antiban/kontak-baru-bypass`.

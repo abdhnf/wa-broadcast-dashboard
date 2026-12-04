@@ -22,6 +22,7 @@ import {
   ChevronLeft,
   ChevronRight,
   RefreshCw,
+  Loader2,
   Smartphone,
   Square,
   CheckSquare,
@@ -37,6 +38,8 @@ import {
   Type,
   FileEdit,
   FileSpreadsheet,
+  QrCode,
+  ArrowRightLeft,
 } from 'lucide-react';
 import { Button } from '../components/ui/Button';
 import { Badge } from '../components/ui/Badge';
@@ -64,6 +67,8 @@ import {
   setKontakBaruBypass,
   fetchMessages,
   fetchQueueStatus,
+  reconnectSession,
+  moveQueue,
   pauseQueue,
   resumeQueue,
   retryMessage,
@@ -76,6 +81,7 @@ import {
   checkKnownContacts,
 } from '../lib/api';
 import { renderMessage } from '../lib/utils';
+import { resolveWaPanelUrl } from '../lib/endpoints';
 import { PHONE_ERROR_MESSAGE, isValidPhone, normalizePhone, toPhoneInput } from '../lib/phone';
 import { broadcastTerhenti, hitungSinkron, perluSinkron, sinkronDaftar } from '../lib/sinkronBroadcast';
 import { exportBroadcastXlsx } from '../lib/exportBroadcast';
@@ -578,6 +584,13 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
    * ikut berubah saat tabel difilter.
    */
   const [sessionPauseInfo, setSessionPauseInfo] = useState(null);
+  // Antrean tertahan karena sesi pengirim terputus (bukan jeda): { sessionId, koneksi, menunggu } | null.
+  const [koneksiTertahan, setKoneksiTertahan] = useState(null);
+  /** id sesi yang sedang disambung ulang dari banner (null = tidak ada). */
+  const [menyambungUlang, setMenyambungUlang] = useState(null);
+  /** Dialog "Pindahkan sekarang": { sessionId, menunggu, batchId, tujuan } atau null. */
+  const [pindahForm, setPindahForm] = useState(null);
+  const [memindah, setMemindah] = useState(false);
   const [loadingQueue, setLoadingQueue] = useState(false);
   const [queueError, setQueueError] = useState('');
   const [sending, setSending] = useState(false);
@@ -2478,10 +2491,16 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
     //    tidak terlihat dari status batch.
     if (!monitorSessionId) {
       if (!resolvedByBatch) setQueuePaused(false);
+      setKoneksiTertahan(null);
       return;
     }
     try {
       const res = await fetchQueueStatus(monitorSessionId);
+      setKoneksiTertahan(
+        res?.tertahanKoneksi && res?.koneksi
+          ? { sessionId: monitorSessionId, koneksi: res.koneksi, menunggu: (res.pendingCount ?? 0) + (res.priorityPendingCount ?? 0) }
+          : null
+      );
       const sessionPaused = Boolean(res?.isPaused);
       if (sessionPaused) {
         // Jeda level sesi ditampilkan lewat banner sendiri. `queuePaused` hanya
@@ -2521,6 +2540,71 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
   useEffect(() => {
     void loadQueueStatus();
   }, [loadQueueStatus]);
+
+  const handleReconnectSession = async (sid) => {
+    if (!sid || menyambungUlang) return;
+    setMenyambungUlang(sid);
+    try {
+      await reconnectSession(sid);
+      setQueueNotice('Menyambung ulang sesi. Antrean broadcast lanjut sendiri setelah tersambung.');
+    } catch (err) {
+      setQueueError(`Gagal menyambung ulang sesi: ${err?.message || 'Error'}`);
+    } finally {
+      setMenyambungUlang(null);
+    }
+  };
+
+  /**
+   * Sesi pengirim yang putus dan masih memegang pesan. Untuk broadcast yang
+   * sedang dibuka, sumbernya ringkasan batch (`sesiTertahan`): broadcast
+   * Auto-Rotate tersebar di beberapa sesi, jadi status satu sesi saja tidak
+   * cukup. Status sesi terpilih ditambahkan bila belum ada di daftar.
+   */
+  const daftarTertahan = useMemo(() => {
+    const dariBatch = Array.isArray(batchSummary?.sesiTertahan)
+      ? batchSummary.sesiTertahan.map((x) => ({ ...x, batchId: campBatchId || null }))
+      : [];
+    if (koneksiTertahan && !dariBatch.some((x) => x.sessionId === koneksiTertahan.sessionId)) {
+      dariBatch.push({ ...koneksiTertahan, batchId: null });
+    }
+    return dariBatch;
+  }, [batchSummary, koneksiTertahan, campBatchId]);
+
+  const handlePindahkanSekarang = async () => {
+    if (!pindahForm?.tujuan || memindah) return;
+    setMemindah(true);
+    try {
+      const res = await moveQueue(pindahForm.sessionId, pindahForm.tujuan, pindahForm.batchId || undefined);
+      const tujuan = Object.entries(res?.perTujuan || {})
+        .map(([id, n]) => `${resolveSessionName(id) || id} (${n})`)
+        .join(', ');
+      if ((res?.dipindah ?? 0) > 0) {
+        setQueueNotice(
+          `${res.dipindah} pesan dipindah ke ${tujuan}.` +
+            (res.tetap ? ` ${res.tetap} pesan tetap menunggu: ${res.catatan || 'tidak ada sesi sehat'}.` : '')
+        );
+      } else {
+        setQueueNotice(res?.catatan ? `Tidak ada pesan yang dipindah: ${res.catatan}.` : 'Tidak ada pesan yang bisa dipindah.');
+      }
+      setPindahForm(null);
+      void loadQueueStatusRef.current?.();
+    } catch (err) {
+      setQueueError(`Gagal memindahkan antrean: ${err?.message || 'Error'}`);
+    } finally {
+      setMemindah(false);
+    }
+  };
+
+  /** Tautan ke panel wa-api yang langsung membuka alur scan ulang QR sesi ini. */
+  const tautanScanUlang = (sid) => {
+    try {
+      const url = new URL(resolveWaPanelUrl());
+      url.searchParams.set('scanUlang', sid);
+      return url.toString();
+    } catch {
+      return resolveWaPanelUrl();
+    }
+  };
 
   /**
    * Lanjutkan jeda level sesi. Hanya ditawarkan untuk jeda manual
@@ -3452,6 +3536,82 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
               </button>
             </div>
           )}
+
+          {/* Sesi pengirim terputus: antrean tidak dijeda, lanjut sendiri saat tersambung.
+              Broadcast Auto-Rotate bisa punya lebih dari satu sesi putus. */}
+          {daftarTertahan.map((t) => {
+            const k = t.koneksi;
+            const jam = new Date(k.sejak).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+            const nama = resolveSessionName(t.sessionId);
+            const judul = k.status === 'logged_out'
+              ? `Sesi pengirim ${nama} keluar dari WhatsApp (logout)`
+              : k.butuhTindakan
+                ? `Sesi pengirim ${nama} terputus dan berhenti menyambung ulang`
+                : `Sesi pengirim ${nama} terputus, sedang menyambung ulang`;
+            const saran = k.status === 'logged_out'
+              ? 'Pindai ulang QR, atau pindahkan pesannya ke nomor lain.'
+              : k.butuhTindakan
+                ? 'Sambungkan ulang, pindai ulang QR, atau pindahkan pesannya ke nomor lain.'
+                : 'Broadcast lanjut sendiri setelah tersambung; pesan yang terputus saat jeda dikembalikan ke antrean, tidak dianggap gagal.';
+            return (
+              <div
+                key={t.sessionId}
+                role="status"
+                className={`p-2.5 rounded-lg border text-[11px] flex flex-col gap-2 ${
+                  k.butuhTindakan ? 'bg-clay-wash border-clay-line text-clay-deep' : 'bg-honey-wash border-honey-line text-honey'
+                }`}
+              >
+                <div>
+                  <span className="font-medium">{judul}</span> sejak pukul {jam}. Ada {t.menunggu} pesan menunggu dan tidak dibuang. {saran}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {k.status !== 'logged_out' && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={Boolean(menyambungUlang)}
+                      onClick={() => void handleReconnectSession(t.sessionId)}
+                      className="h-7 text-[11px]"
+                    >
+                      {menyambungUlang === t.sessionId ? <Loader2 className="w-3 h-3 mr-1 animate-spin" /> : <RefreshCw className="w-3 h-3 mr-1" />}
+                      Sambungkan ulang
+                    </Button>
+                  )}
+                  <Button asChild variant="outline" size="sm" className="h-7 text-[11px]">
+                    <a href={tautanScanUlang(t.sessionId)} target="_blank" rel="noreferrer">
+                      <QrCode className="w-3 h-3 mr-1" />
+                      Scan ulang QR
+                    </a>
+                  </Button>
+                  {t.menunggu > 0 && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setPindahForm({ sessionId: t.sessionId, menunggu: t.menunggu, batchId: t.batchId, tujuan: 'auto' })}
+                      className="h-7 text-[11px]"
+                    >
+                      <ArrowRightLeft className="w-3 h-3 mr-1" />
+                      Pindahkan sekarang
+                    </Button>
+                  )}
+                  {campBatchId && !queuePaused && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void handleTogglePause()}
+                      className="h-7 text-[11px]"
+                    >
+                      <Pause className="w-3 h-3 mr-1" />
+                      Jeda broadcast
+                    </Button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
 
           {sessionPauseInfo && (
             <div className="p-2.5 rounded-lg bg-honey-wash border border-honey-line text-[11px] text-honey flex flex-col sm:flex-row sm:items-start gap-2">
@@ -4877,6 +5037,66 @@ export function BroadcastPage({ groups, templates, sessions, contacts = [], laun
             </Button>
             <Button type="button" size="sm" disabled={savingBypassKb} onClick={() => void terapkanBypassKb(true)} className="text-xs">
               {savingBypassKb ? 'Menyimpan...' : `Nyalakan ${bypassKbForm?.jam ?? 1} jam`}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Tindakan darurat: pindahkan pesan broadcast dari sesi yang putus ke nomor lain. */}
+      <Dialog open={Boolean(pindahForm)} onOpenChange={(open) => !memindah && !open && setPindahForm(null)}>
+        <DialogContent className="sm:max-w-md w-[calc(100%-1.5rem)] sm:w-full max-h-[calc(100dvh-1.5rem)] flex flex-col gap-0 p-0 overflow-hidden">
+          <DialogHeader className="shrink-0 px-5 pt-5 pb-3 pr-12 border-b border-line">
+            <DialogTitle>Pindahkan pesan ke nomor lain?</DialogTitle>
+          </DialogHeader>
+          <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 text-xs text-ink-soft space-y-3">
+            <p>
+              {pindahForm?.menunggu ?? 0} pesan{pindahForm?.batchId ? <> broadcast <strong className="text-ink">{selectedCampaign?.name || 'ini'}</strong></> : ''} yang
+              menunggu di <strong className="text-ink">{resolveSessionName(pindahForm?.sessionId)}</strong> dipindah sekarang,
+              tanpa menunggu sesi tersambung. Penerima akan menerima pesan dari nomor tujuan.
+            </p>
+            <ul className="list-disc pl-4 space-y-0.5 text-ink-muted">
+              <li>Balasan chatbot dan operator tidak ikut dipindah.</li>
+              <li>Batas pengiriman nomor tujuan tetap berlaku (kuota penerima baru, jam kirim, jeda), jadi pesan bisa tertahan di sana.</li>
+            </ul>
+            <fieldset className="space-y-1.5">
+              <legend className="mb-1.5 font-semibold text-ink">Nomor tujuan</legend>
+              {[
+                { id: 'auto', name: 'Auto-Rotate', ket: 'Disebar ke nomor sehat di pool wa-api.', ok: true },
+                ...(sessions || [])
+                  .filter((x) => x.id !== pindahForm?.sessionId)
+                  .map((x) => ({
+                    id: x.id,
+                    name: x.name || x.id,
+                    ket: x.status === 'connected' ? (x.phone ? `+${x.phone}` : 'Tersambung') : 'Sedang tidak tersambung',
+                    ok: x.status === 'connected',
+                  })),
+              ].map((o) => (
+                <label
+                  key={o.id}
+                  className={`flex items-start gap-2 rounded-md border px-3 py-2 ${o.ok ? 'cursor-pointer' : 'opacity-50 cursor-not-allowed'} ${pindahForm?.tujuan === o.id ? 'border-sea-line bg-sea-wash text-ink' : 'border-line'}`}
+                >
+                  <input
+                    type="radio"
+                    name="pindah-tujuan"
+                    className="mt-0.5"
+                    checked={pindahForm?.tujuan === o.id}
+                    disabled={!o.ok || memindah}
+                    onChange={() => setPindahForm((f) => ({ ...f, tujuan: o.id }))}
+                  />
+                  <span className="min-w-0">
+                    <span className="block font-semibold text-ink">{o.name}</span>
+                    <span className="block text-[11px] text-ink-muted">{o.ket}</span>
+                  </span>
+                </label>
+              ))}
+            </fieldset>
+          </div>
+          <DialogFooter className="shrink-0 px-5 py-3 pt-3 flex-row justify-end gap-2">
+            <Button type="button" variant="outline" size="sm" disabled={memindah} onClick={() => setPindahForm(null)} className="text-xs">
+              Batal
+            </Button>
+            <Button type="button" size="sm" disabled={memindah || !pindahForm?.tujuan} onClick={() => void handlePindahkanSekarang()} className="text-xs">
+              {memindah ? 'Memindahkan...' : `Pindahkan ${pindahForm?.menunggu ?? 0} pesan`}
             </Button>
           </DialogFooter>
         </DialogContent>
